@@ -187,6 +187,8 @@ MUTATIONS = [
     ("own xdelta3 in tools/", write("testgame/tools/xdelta3", "x"), "files.bundled-tool", "INFO"),
     ("empty covers entry", lambda r: pj(r, image={"screenshot": "screenshot.png", "covers": [""]}), "port.json.covers", "INFO"),
     ("CPU governor written", insert('echo performance > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor\n'), "sh.sysfs-write", "WARN"),
+    ("runtime mounted and never used", insert('godot_dir=/tmp/godot\n$ESUDO mount "$controlfolder/libs/godot_4.7.1.squashfs" "${godot_dir}"\n'), "sh.runtime-unused", "WARN"),
+    ("port.json copied back from a handheld", lambda r: (lambda p: p.write_text(__import__("json").dumps({**__import__("json").loads(p.read_text()), "files": {"a": "b"}, "status": {"status": "Installed"}})))(gd(r) / "port.json"), "port.json.installed-state", "INFO"),
     ("square cover", write("testgame/cover.png", png(240, 240)), "images.cover-size", "ERROR"),
     ("cover at 400x300", write("testgame/cover.png", png(400, 300)), "images.cover-size", "ERROR"),
     ("template placeholder left in a licence", write("testgame/licenses/LICENSE.extra.txt", "Copyright (c) 2026 PORTER_NAME\nMIT\n"), "files.placeholder", "WARN"),
@@ -208,7 +210,6 @@ MUTATIONS = [
     ("TERM trap that forwards to a child", insert("trap 'kill -TERM \"$child\" 2>/dev/null || :' TERM\n"), "sh.signal-handling", "WARN"),
     ("notice linking to files that are not shipped", write("testgame/NOTICES.md", "See [source](artifacts/loader-source.zip) and [text](third_party/LICENSE).\n"), "files.dead-link", "WARN"),
     ("loader build no merged port ships", write("testgame/gmloadernext.aarch64", "not a real loader"), "files.loader-build", "INFO"),
-    ("library with debug sections", write("testgame/libs.aarch64/libbig.so.1", b"\x7fELF" + b".debug_info" + b"\0" * 1_100_000), "libs.unstripped", "INFO"),
     ("cover in wrong place", write("testgame/data/cover.png", png(64, 64)), "files.cover-location", "WARN"),
     ("README without a thank-you", write("testgame/README.md", README.replace("## Notes\n\nThanks.", "## About\n\nA game.")), "readme.thanks", "WARN"),
     ("README no Controls", write("testgame/README.md", README.replace("## Controls", "## Keys")), "readme.section", "WARN"),
@@ -315,6 +316,7 @@ MUTATIONS = [
 
 # (name, change): valid ways of writing a port; must add no ERROR or WARN
 VALID = [
+    ("runtime mounted and used", both(lambda r: pj(r, runtime=["weston_pkg_0.2.squashfs"]), insert('weston_dir=/tmp/weston\n$ESUDO mount "$controlfolder/libs/weston_pkg_0.2.squashfs" "${weston_dir}"\n$ESUDO $weston_dir/westonwrap.sh headless noop kiosk crusty_x11egl\n'))),
     ("taskset through PortMaster's helper", insert('source "$controlfolder/tasksetter"\n')),
     ("reading the governor", insert('cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor > "$GAMEDIR/gov.txt"\n')),
     ("cover at 640x480", write("testgame/cover.png", png(640, 480))),
@@ -326,7 +328,6 @@ VALID = [
     ("header with a comment and export controlfolder", lambda r: sh(r, lambda s: s.replace('if [ -d "/opt/system', '# PortMaster preamble\nif [ -d "/opt/system', 1).replace("source $controlfolder/control.txt", "export controlfolder\nsource $controlfolder/control.txt", 1))),
     ("notice linking to shipped files, a URL and an anchor", write("testgame/licenses/NOTICES.md", "See [text](LICENSE.testgame), [site](https://example.org/x.zip), [top](#top) and [readme](../README.md).\n")),
     ("upstream README copied into licenses/", write("testgame/licenses/UPSTREAM.md", "See [guide](docs/COMPILING.md).\n")),
-    ("small ELF with debug sections", write("testgame/libs.aarch64/libsmall.so.1", b"\x7fELF" + b".debug_info" + b"\0" * 1000)),
     ("rm below a case pattern on the same line (gris)", insert('case "$D" in "$W"/*) ;; *) [ -n "$top" ] && rm -rf "${GAMEDIR:?}/$top" ;; esac\n')),
     ("mv then rm of another variable (FTL)", insert('mv "$unpacked/$gog_data/"* "$GAMEDIR/" && rm -rf "$unpacked" "$GAMEDIR/x"\n')),
     ("rm with a quoted command substitution (gris)", insert('rm -rf "$GAMEDIR/Game_Data/$(basename "$f")"\n')),

@@ -278,6 +278,10 @@ def port_json(port):
     for a in actual if port.scripts and gd else []:
         if a not in items:
             yield Finding("port.json.items", ERROR, f"`{a}` is in the package but not in items.", file=f)
+    extra = sorted(set(pj) - {"version", "name", "items", "items_opt", "attr"})
+    if extra:
+        yield Finding("port.json.installed-state", INFO, f"port.json has top-level `{'`, `'.join(extra)}`. PortMaster writes those when it installs a port on a handheld, so this file was copied back "
+                      "from a device. None of the 150 merged port.json files sampled has them.", file=f, fix="Delete the keys; keep `version`, `name`, `items`, `items_opt` and `attr`.")
     for k in attr:
         if k not in data.PORT_JSON_ATTRS:
             yield Finding("port.json.unknown-attr", WARN, f"Unknown attr {k!r}.", file=f)
@@ -1540,6 +1544,20 @@ def script_hygiene(port):
                               + (" PortMaster has its own helper for CPU placement: `source \"$controlfolder/tasksetter\"` provides `$TASKSET`, which pins a game to the fastest cores (43 merged ports use it)." if gov else ""),
                               file=f, line=wr[0],
                               fix=('Drop the governor code. For CPU placement add `source "$controlfolder/tasksetter"` and start the game with `$TASKSET "$GAMEDIR/$BINARY"`.' if gov else "Drop the write; if the game really needs it, say which device problem it fixes."))
+            for n, l in code:
+                m = re.search(r"\bmount\b[^#\n]*?([\w.${}-]+)\.squashfs\"?\s+\"?\$\{?(\w+)\}?\"?\s*$", l.strip())
+                if not m or re.search(r"\bumount\b", l):
+                    continue
+                rt, var = m.group(1), m.group(2)
+                ref = re.fullmatch(r"\$\{?(\w+)\}?", rt)
+                if ref:   # the runtime name sits in a variable: show its value
+                    val = next((re.match(r"\w+=[\"']?([^\"'\s]+)", x.strip()).group(1) for _, x in code if re.match(ref.group(1) + r"=", x.strip())), rt)
+                    rt = val
+                if not any(re.search(r"\$\{?" + var + r"\b", x) and not re.search(r"\b(?:mount|umount|mkdir|rm)\b", x) and not re.match(r"(?:export\s+)?" + var + r"=", x.strip()) for _, x in code):
+                    yield Finding("sh.runtime-unused", WARN, f"The script mounts `{rt}.squashfs` at `{var}`, but nothing is run from it afterwards. The player downloads and mounts a runtime for nothing. "
+                                  "0 of the 262 merged scripts that mount a runtime do this.", file=f, line=n,
+                                  fix=f"Drop the mount and the umount, and take `{rt}.squashfs` out of port.json `runtime`; or start the game from the runtime.")
+                    break
             um = next(((n, l) for n, l in code if re.match(r"umask\s+\d+", l)), None)
             if um:
                 yield Finding("sh.umask", WARN, f"`{um[1][:40]}` (line {um[0]}) changes the file mode for everything the script and the game create. None of the "
@@ -1743,38 +1761,6 @@ def dead_links(port):
                           f"{', '.join('`' + x + '`' for x in missing[:5])}{', ...' if len(missing) > 5 else ''}. A licence or source notice that points at a missing file "
                           "does not give anyone the text or the source it promises.",
                           file=port.rel(p), fix="Add the files, or change the notice to a link that works (the upstream repository and tag) and delete the rest.")
-
-
-@check
-def unstripped_binaries(port):
-    """Native files with debug sections: size the player downloads and copies to the SD card for nothing."""
-    if port.gamedir is None:
-        return
-    big = []
-    for p in port.logical_files():
-        try:
-            if p.stat().st_size < 1_000_000:
-                continue
-            with open(p, "rb") as fh:
-                head = fh.read(4)
-                if head != b"\x7fELF":
-                    continue
-                fh.seek(0)
-                raw = fh.read()
-        except OSError:
-            continue
-        if b".debug_info" not in raw:
-            continue
-        ref = data.KNOWN_BINARIES.get(p.name)   # the shared Android libs (libc++_shared.so ...) ship with debug sections in 360+ merged ports
-        if ref and hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()[:12] in ref["hashes"]:
-            continue
-        big.append((len(raw), p))
-    if big:
-        total = sum(n for n, _ in big)
-        yield Finding("libs.unstripped", INFO, f"{', '.join(f'{port.rel(p)} ({n / 1048576:.1f} MB)' for n, p in sorted(big, reverse=True)[:3])} "
-                      f"{'has' if len(big) == 1 else 'have'} debug sections that nothing on the device reads"
-                      f"{f' ({len(big)} files, {total / 1048576:.1f} MB together)' if len(big) > 1 else ''}.",
-                      file=port.rel(sorted(big, reverse=True)[0][1]), fix="Run `strip --strip-unneeded` on it and ship the stripped file.")
 
 @check
 def script_platform(port):
