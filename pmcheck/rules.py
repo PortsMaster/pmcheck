@@ -281,7 +281,7 @@ def port_json(port):
     extra = sorted(set(pj) - {"version", "name", "items", "items_opt", "attr"})
     if extra:
         yield Finding("port.json.installed-state", INFO, f"port.json has top-level `{'`, `'.join(extra)}`. PortMaster writes those when it installs a port on a handheld, so this file was copied back "
-                      "from a device. None of the 150 merged port.json files sampled has them.", file=f, fix="Delete the keys; keep `version`, `name`, `items`, `items_opt` and `attr`.")
+                      "from a device. None of the 150 merged port.json files sampled has them.", file=f, fix=f"Generate a fresh port.json with {data.JSON_GENERATOR} instead of reusing the one from the handheld.")
     for k in attr:
         if k not in data.PORT_JSON_ATTRS:
             yield Finding("port.json.unknown-attr", WARN, f"Unknown attr {k!r}.", file=f)

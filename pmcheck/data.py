@@ -81,6 +81,7 @@ PACKAGING_GUIDE = "https://portmaster.games/contribute/porting/packaging/"
 SCRIPT_TEMPLATES = "https://portmaster.games/contribute/porting/script-templates/"
 DISCORD_FIRST_PORT = "https://discord.com/channels/1122861252088172575/1232622554984878120"
 PNG_COMPRESSOR = "https://portmaster.games/tools/png-compressor/"
+JSON_GENERATOR = "https://portmaster.games/tools/json-generator/"
 COVER_GENERATOR = "https://portmaster.games/tools/cover-generator/"
 LOOSE_FILE_LIMIT = 100
 PART_RE_SPLIT = re.compile(r"\.part\.\d+$")
