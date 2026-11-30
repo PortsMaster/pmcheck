@@ -33,7 +33,7 @@ class GitFetch(unittest.TestCase):
         self.commit("base")
         git(self.wt, "push", "-q", str(self.bare), "HEAD:refs/heads/main")
         self.base = git(self.wt, "rev-parse", "HEAD")
-        meta = mock.patch.object(ghpr, "_meta", lambda n, strict: {"title": f"PR #{n}", "state": "open", "repo": ghpr.REPO})
+        meta = mock.patch.object(ghpr, "_meta", lambda n, strict, repo=ghpr.REPO: {"title": f"PR #{n}", "state": "open", "repo": repo})
         meta.start()
         self.addCleanup(meta.stop)
 
@@ -124,3 +124,13 @@ class GitFetch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParsePR(unittest.TestCase):
+    def test_both_repos_and_nothing_else(self):
+        self.assertEqual(ghpr.parse_pr("https://github.com/PortsMaster-MV/PortMaster-MV-New/pull/179"), ("PortsMaster-MV/PortMaster-MV-New", 179))
+        self.assertEqual(ghpr.parse_pr("https://github.com/portsmaster/portmaster-new/pull/5/files"), ("PortsMaster/PortMaster-New", 5))
+        self.assertIsNone(ghpr.parse_pr("https://github.com/someone/PortMaster-MV-New/pull/1"))
+        self.assertIsNone(ghpr.parse_pr("https://github.com/PortsMaster-MV/PortMaster-New/pull/1"))
+        self.assertEqual(ghpr.pr_number("https://github.com/PortsMaster-MV/PortMaster-MV-New/pull/179"), 179)
+        self.assertEqual(ghpr.pr_repo("https://github.com/PortsMaster/PortMaster-New/pull/9"), "PortsMaster/PortMaster-New")

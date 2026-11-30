@@ -162,8 +162,18 @@ def structure(port):
     for p in port.files():
         size = p.stat().st_size
         if size > data.GIT_FILE_LIMIT:
-            yield Finding("structure.file-too-big", ERROR, f"{port.rel(p)} is {size >> 20} MB; GitHub rejects files over 100 MB.",
-                          file=port.rel(p), fix="Split into several .tar.gz archives along content boundaries.")
+            rel = port.rel(p)
+            inside = str(p.relative_to(port.gamedir)) if port.gamedir is not None and port.gamedir in p.parents else p.name
+            if re.search(r"\.(tar\.gz|tgz)$", p.name, re.I):
+                folders = " ".join(d.name + "/" for d in sorted(port.gamedir.iterdir()) if d.is_dir() and d.name not in ("libs.aarch64", "licenses")) if port.gamedir is not None else "gamedata/"
+                snip = data.SPLIT_TAR_SNIPPET.format(folders=folders or "gamedata/", guard=f"{folders.split()[0] if folders else 'gamedata/'}<some-known-file>")
+                how = "Cut the archive into parts under 100 MB and extract from the joined parts (example below), or make several archives along content boundaries."
+            else:
+                snip = data.SPLIT_SNIPPET.format(file=inside)
+                how = ("A single file cannot be split along content boundaries, and packing an already compressed file (.apk, .port, .pck, video) into a .tar.gz saves nothing. "
+                       "Cut it into parts under 100 MB and join them on the first launch (example below).")
+            yield Finding("structure.file-too-big", ERROR, f"{rel} is {size >> 20} MB; GitHub rejects files over 100 MB.",
+                          file=rel, snippet=snip, fix=how)
     # metadata shipped twice: next to the .sh and again in the game folder (only one copy is used)
     if port.root != port.gamedir:
         dups = sorted(f.name for f in port.top_files if f.name.lower() in data.META_FILES and (port.gamedir / f.name).is_file()

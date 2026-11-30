@@ -1,6 +1,6 @@
 """pmcheck CLI.
 
-  python -m pmcheck <zip|folder|PortMaster-New PR link> [--pr] [--format md|json|github] [--ai] [--warn-only]
+  python -m pmcheck <zip|folder|PortMaster-New or PortMaster-MV-New PR link> [--pr] [--format md|json|github] [--ai] [--warn-only]
   python -m pmcheck --sweep <PortMaster-New/ports>     rule hit counts across many ports
 """
 import argparse

@@ -116,7 +116,7 @@ async def check_target(target, workdir, pr, end, pr_files=None):
 
 
 @tree.command(name="checkport", description="Check a PortMaster port zip against the packaging guidelines", guild=GUILD)
-@app_commands.describe(url="Port .zip link (Discord attachment or GitHub) or a PortMaster-New pull request link")
+@app_commands.describe(url="Port .zip link (Discord attachment or GitHub) or a PortMaster-New / PortMaster-MV-New pull request link")
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.guild_only()
 async def checkport(inter: discord.Interaction, url: str):
@@ -129,7 +129,7 @@ async def checkport(inter: discord.Interaction, url: str):
         return
     if not prn and not url_ok(url):
         log(f"  rejected: host {urlparse(url).hostname}")
-        await inter.response.send_message("Send a port .zip link (Discord attachment or GitHub release asset) or a PortMaster-New pull request link.", ephemeral=True)
+        await inter.response.send_message("Send a port .zip link (Discord attachment or GitHub release asset) or a PortMaster-New / PortMaster-MV-New pull request link.", ephemeral=True)
         return
     if lock.locked():
         log("  rejected: another check is running")
@@ -144,7 +144,7 @@ async def checkport(inter: discord.Interaction, url: str):
             pr_files = None
             if prn:
                 info, targets = await asyncio.wait_for(asyncio.to_thread(ghpr.fetch, url, tmp / "ports", MAX_BYTES, log), DEADLINE / 2)
-                title = f"PR #{prn}: {info['title']}" + ("" if info["state"] == "open" else f" ({info['state']})")
+                title = f"PR #{prn}" + ("" if info.get("base", ghpr.REPO) == ghpr.REPO else f" ({info['base'].split('/')[1]})") + f": {info['title']}" + ("" if info["state"] == "open" else f" ({info['state']})")
                 pr_files = tmp / "pr-files.txt"
                 pr_files.write_text("\n".join(info.get("files", [])) + "\n")
             else:

@@ -1,4 +1,4 @@
-"""Fetch the port folders of a PortMaster-New pull request (no code execution).
+"""Fetch the port folders of a PortMaster-New (or PortMaster-MV-New) pull request (no code execution).
 
 Normal path: anonymous git over HTTPS (refs/pull/N/head of the upstream repo), which doesn't count
 against the REST API quota: commits only to find the merge base, then the two trees without blobs,
@@ -21,8 +21,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = "PortsMaster/PortMaster-New"
+REPOS = (REPO, "PortsMaster-MV/PortMaster-MV-New")   # the checker also reads pull requests of the second repo
 GIT_REMOTE = f"https://github.com/{REPO}.git"
-PR_RE = re.compile(r"^https://github\.com/PortsMaster/PortMaster-New/pull/(\d+)(?:[/?#].*)?$", re.I)
+PR_RE = re.compile(r"^https://github\.com/(PortsMaster/PortMaster-New|PortsMaster-MV/PortMaster-MV-New)/pull/(\d+)(?:[/?#].*)?$", re.I)
 API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
 MAX_PORTS = 3
@@ -34,9 +35,23 @@ class PRError(ValueError):
     pass
 
 
-def pr_number(url):
+def parse_pr(url):
+    """(repository, number) of a pull request link in one of REPOS, else None."""
     m = PR_RE.match(url.strip())
-    return int(m.group(1)) if m else None
+    if not m:
+        return None
+    repo = next(r for r in REPOS if r.lower() == m.group(1).lower())
+    return repo, int(m.group(2))
+
+
+def pr_number(url):
+    got = parse_pr(url)
+    return got[1] if got else None
+
+
+def pr_repo(url):
+    got = parse_pr(url)
+    return got[0] if got else None
 
 
 def _get(url, raw=False, timeout=60, tries=5, accept="application/vnd.github+json"):
@@ -92,14 +107,14 @@ class _GitUnavailable(Exception):
     pass
 
 
-def _meta(n, strict):
+def _meta(n, strict, repo=REPO):
     """PR metadata from the REST API. strict=False: fall back to defaults when the API refuses."""
     try:
-        pr = _get(f"{API}/repos/{REPO}/pulls/{n}")
+        pr = _get(f"{API}/repos/{repo}/pulls/{n}")
     except PRError:
         if strict:
             raise
-        return {"title": f"PR #{n}", "state": "open", "repo": REPO}
+        return {"title": f"PR #{n}", "state": "open", "repo": repo}
     head = pr.get("head") or {}
     return {"title": pr.get("title", ""), "state": pr.get("state", ""),
             "repo": (head.get("repo") or {}).get("full_name") or "", "sha": head.get("sha") or ""}
@@ -146,16 +161,17 @@ def _write(dest, name, path, data):
     out.write_bytes(data)
 
 
-def fetch(url, dest, max_bytes, log=print, remote=GIT_REMOTE):
+def fetch(url, dest, max_bytes, log=print, remote=None):
     """Download the ports a PR touches into dest/<name>/. Returns (info dict, [port folder paths])."""
-    n = pr_number(url)
-    if n is None:
-        raise PRError("Not a PortMaster-New pull request link.")
+    got = parse_pr(url)
+    if got is None:
+        raise PRError("Not a PortMaster-New or PortMaster-MV-New pull request link.")
+    base, n = got
     try:
-        return _fetch_git(n, dest, max_bytes, log, remote)
+        return _fetch_git(n, dest, max_bytes, log, remote or f"https://github.com/{base}.git", base)
     except _GitUnavailable as e:
         log(f"  git fetch unavailable ({e}); using the GitHub API")
-        return _fetch_api(n, dest, max_bytes, log)
+        return _fetch_api(n, dest, max_bytes, log, base)
 
 
 def _git(cwd, *args, timeout=300, data=None):
@@ -195,7 +211,22 @@ def _git_fetch(cwd, n, *args):
         raise PRError(f"git fetch failed: {e}")
 
 
-def _fetch_git(n, dest, max_bytes, log, remote):
+def _pr_files(base_repo, n):
+    """(changed files without deletions, all touched ports/ files) of a PR from the REST API."""
+    changed, touched = [], []
+    for page in range(1, 31):
+        files = _get(f"{API}/repos/{base_repo}/pulls/{n}/files?per_page=100&page={page}")
+        for f in files:
+            if f.get("status") != "removed":
+                changed.append(f["filename"])
+            if f["filename"].startswith("ports/"):
+                touched.append(f["filename"])
+        if len(files) < 100:
+            break
+    return changed, touched
+
+
+def _fetch_git(n, dest, max_bytes, log, remote, base_repo=REPO):
     dest = Path(dest)
     work = Path(tempfile.mkdtemp(prefix="pmcheck-git-", dir=dest.parent if dest.parent.is_dir() else None))
     try:
@@ -203,7 +234,7 @@ def _fetch_git(n, dest, max_bytes, log, remote):
         a = work / "hist"
         a.mkdir()
         _git(a, "init", "-q")
-        _git_fetch(a, n, "--filter=tree:0", remote, f"+refs/pull/{n}/head:refs/pr", "+refs/heads/main:refs/main")
+        _git_fetch(a, n, "--filter=tree:0", remote, f"+refs/pull/{n}/head:refs/pr", "+HEAD:refs/main")
         sha = _git(a, "rev-parse", "refs/pr").decode().strip()
         try:
             base = _git(a, "merge-base", "refs/main", "refs/pr").decode().strip()
@@ -215,13 +246,17 @@ def _fetch_git(n, dest, max_bytes, log, remote):
         b.mkdir()
         _git(b, "init", "-q")
         _git_fetch(b, n, "--depth=1", "--filter=blob:none", remote, f"+{sha}:refs/pr", f"+{base}:refs/base")
-        out = _git(b, "diff", "--name-only", "--no-renames", "-z", "refs/base", "refs/pr", "--", "ports/")
-        alln = _git(b, "diff", "--name-only", "--no-renames", "-z", "--diff-filter=d", "refs/base", "refs/pr")
-        changed = [p for p in alln.decode(errors="surrogateescape").split("\0") if p]
-        touched = [p for p in out.decode(errors="surrogateescape").split("\0") if p]
+        if base == sha:
+            # already merged into main: the diff against main is empty, GitHub still knows what the PR changed
+            changed, touched = _pr_files(base_repo, n)
+        else:
+            out = _git(b, "diff", "--name-only", "--no-renames", "-z", "refs/base", "refs/pr", "--", "ports/")
+            alln = _git(b, "diff", "--name-only", "--no-renames", "-z", "--diff-filter=d", "refs/base", "refs/pr")
+            changed = [p for p in alln.decode(errors="surrogateescape").split("\0") if p]
+            touched = [p for p in out.decode(errors="surrogateescape").split("\0") if p]
         names = _port_names(n, [p for p in changed if p.startswith("ports/")] or touched)
-        meta = _meta(n, strict=False)
-        info = {"number": n, "title": meta["title"], "state": meta["state"], "repo": meta.get("repo") or REPO,
+        meta = _meta(n, strict=False, repo=base_repo)
+        info = {"number": n, "title": meta["title"], "state": meta["state"], "repo": meta.get("repo") or base_repo, "base": base_repo,
                 "sha": sha, "ports": names, "files": changed}
         # 3. validate every entry before any blob comes down
         jobs, total = [], 0
@@ -293,14 +328,14 @@ def _export(repo, dest, jobs):
         p.stdout.close()
 
 
-def _fetch_api(n, dest, max_bytes, log):
-    meta = _meta(n, strict=True)
+def _fetch_api(n, dest, max_bytes, log, base=REPO):
+    meta = _meta(n, strict=True, repo=base)
     repo, sha = meta["repo"], meta["sha"]
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise PRError("The PR's source branch is gone (fork deleted?).")
     names, changed = [], []
     for page in range(1, 31):
-        files = _get(f"{API}/repos/{REPO}/pulls/{n}/files?per_page=100&page={page}")
+        files = _get(f"{API}/repos/{base}/pulls/{n}/files?per_page=100&page={page}")
         for f in files:
             if f.get("status") != "removed":
                 changed.append(f["filename"])
@@ -309,7 +344,7 @@ def _fetch_api(n, dest, max_bytes, log):
         if len(files) < 100:
             break
     names = _port_names(n, names)
-    info = {"number": n, "title": meta["title"], "state": meta["state"], "repo": repo, "sha": sha, "ports": names, "files": changed}
+    info = {"number": n, "title": meta["title"], "state": meta["state"], "repo": repo, "base": base, "sha": sha, "ports": names, "files": changed}
     jobs, total = [], 0
     for name in names:
         tsha = _subtree(repo, sha, name)

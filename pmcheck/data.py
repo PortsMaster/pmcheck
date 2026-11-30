@@ -87,6 +87,48 @@ LOOSE_FILE_LIMIT = 100
 PART_RE_SPLIT = re.compile(r"\.part\.\d+$")
 GIT_FILE_LIMIT = 100 * 1024 * 1024
 
+# A single file over GitHub's 100 MB limit: cut into numbered parts (the .part.NNN naming the merged runtimes use), join once on first launch
+SPLIT_SNIPPET = '''\
+# create (on the build machine): parts of 95 MB, then remove the original
+split -b 95M -d -a 3 --numeric-suffixes=1 {file} {file}.part.
+rm {file}
+
+# launch script, after cd "$GAMEDIR": join the parts once, then delete them
+PART_FILES=({file}.part.*)
+if [[ -f "${{PART_FILES[0]}}" ]]; then
+    pm_message "Preparing game data, this can take a few minutes..." --title "Please wait"
+    if ! cat "${{PART_FILES[@]}}" > "{file}"; then
+        rm -f "{file}"
+        pm_show_error "Could not prepare the game data. Check that there is enough free space, then launch again." --title "Preparing failed"
+        exit 1
+    fi
+    $ESUDO rm -f "${{PART_FILES[@]}}"
+elif [ ! -f "{file}" ]; then
+    pm_show_error "No game data found. Reinstall the port." --title "Game data missing"
+    exit 1
+fi'''
+
+# The same for a .tar.gz that is over the limit: cut the archive, join and extract in one step
+SPLIT_TAR_SNIPPET = '''\
+# create (on the build machine): the archive in parts of 95 MB
+tar czf gamedata.tar.gz --owner=0 --group=0 --numeric-owner {folders}
+split -b 95M -d -a 3 --numeric-suffixes=1 gamedata.tar.gz gamedata.tar.gz.part.
+rm gamedata.tar.gz
+
+# launch script, after cd "$GAMEDIR"
+ARCHIVE_FILES=(gamedata.tar.gz.part.*)
+if [[ -f "${{ARCHIVE_FILES[0]}}" ]]; then
+    pm_message "Extracting game data, this can take a few minutes..." --title "Please wait"
+    if ! cat "${{ARCHIVE_FILES[@]}}" | gunzip -c | tar --no-same-owner -xf -; then
+        pm_show_error "Could not extract the game data. Check that there is enough free space, then launch again." --title "Extraction failed"
+        exit 1
+    fi
+    $ESUDO rm -f "${{ARCHIVE_FILES[@]}}"
+elif [ ! -f '{guard}' ]; then
+    pm_show_error "No game data found. Reinstall the port." --title "Game data missing"
+    exit 1
+fi'''
+
 TAR_SNIPPET = '''\
 # create (on the build machine)
 tar czf gamedata.tar.gz --owner=0 --group=0 --numeric-owner {folders}

@@ -781,3 +781,29 @@ class Guidance(unittest.TestCase):
         from pmcheck.report import markdown
         md = markdown("p", self.fs("sh.boilerplate", "files.missing"))
         self.assertLess(md.index("findings below are about how the package"), md.index("## ⚠️ WARN"))
+
+
+class FileTooBig(unittest.TestCase):
+    def finding(self, name):
+        from unittest import mock
+        from pmcheck import data
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(data, "GIT_FILE_LIMIT", 1000):
+            make_port(t)
+            (Path(t) / "testgame" / name).write_bytes(b"x" * 5000)
+            port = load(t)
+            try:
+                return next(f for f in run_all(port) if f.rule == "structure.file-too-big" and f.file.endswith(name))
+            finally:
+                port.cleanup()
+
+    def test_single_file_gets_the_split_and_join_example(self):
+        f = self.finding("testgame.port")
+        self.assertIn("split -b 95M", f.snippet)
+        self.assertIn('cat "${PART_FILES[@]}" > "testgame.port"', f.snippet)
+        self.assertIn("pm_show_error", f.snippet)
+        self.assertIn("already compressed", f.fix)
+
+    def test_archive_gets_the_tar_example(self):
+        f = self.finding("data.tar.gz")
+        self.assertIn("gunzip -c | tar --no-same-owner -xf -", f.snippet)
+        self.assertIn("gamedata.tar.gz.part.*", f.snippet)
