@@ -190,6 +190,10 @@ MUTATIONS = [
     ("runtime mounted and never used", insert('godot_dir=/tmp/godot\n$ESUDO mount "$controlfolder/libs/godot_4.7.1.squashfs" "${godot_dir}"\n'), "sh.runtime-unused", "WARN"),
     ("port.json copied back from a handheld", lambda r: (lambda p: p.write_text(__import__("json").dumps({**__import__("json").loads(p.read_text()), "files": {"a": "b"}, "status": {"status": "Installed"}})))(gd(r) / "port.json"), "port.json.installed-state", "INFO"),
     ("own patcher program instead of utils/patcher.txt", insert('export PATCHER_FILE="$GAMEDIR/setup/patchscript"\n"$GAMEDIR/pmpatcher" -f "$PATCHER_FILE" -g "Game"\n'), "sh.own-patcher", "WARN"),
+    ("glibc tested by running the program", insert('probe=$("$GAMEDIR/testgame.aarch64" 2>&1)\nprintf \'%s\\n\' "$probe" | grep -q glibc || BINARY=old\n'), "sh.glibc-probe", "WARN"),
+    ("settings file turned into variables", insert('grep -q \'^a=1\' "$GAMEDIR/settings.txt" && export A=1\ngrep -q \'^b=1\' "$GAMEDIR/settings.txt" && export B=1\ngrep -q \'^c=1\' "$GAMEDIR/settings.txt" && export C=1\n'), "sh.settings-parser", "INFO"),
+    ("decrypted game files asked for", lambda r: pj(r, inst="Copy your own decrypted game files into gamedata."), "port.drm-wording", "WARN"),
+    ("paid game without a store link", lambda r: pj(r, availability="paid", rtr=False, store=[]), "port.json.store", "INFO"),
     ("square cover", write("testgame/cover.png", png(240, 240)), "images.cover-size", "ERROR"),
     ("cover at 400x300", write("testgame/cover.png", png(400, 300)), "images.cover-size", "ERROR"),
     ("template placeholder left in a licence", write("testgame/licenses/LICENSE.extra.txt", "Copyright (c) 2026 PORTER_NAME\nMIT\n"), "files.placeholder", "WARN"),
@@ -317,6 +321,10 @@ MUTATIONS = [
 
 # (name, change): valid ways of writing a port; must add no ERROR or WARN
 VALID = [
+    ("glibc tested with CFW_GLIBC", insert('[ "${CFW_GLIBC:-0}" -ge 238 ] 2>/dev/null || BINARY=old\n')),
+    ("32-bit EGL library chosen only when none is set", insert('if [ -z "$SDL_VIDEO_EGL_DRIVER" ] && [ -e /usr/lib32/libEGL.so.1 ]; then\n  export SDL_VIDEO_EGL_DRIVER=/usr/lib32/libEGL.so.1\nfi\n')),
+    ("a build for older glibc next to the normal one", both(lambda r: shutil.copy(FIX / "libglibc217.so.1", gd(r) / "testgame-glibc2.28.aarch64"), lambda r: pj(r, min_glibc=""))),
+    ("paid game with a store link", lambda r: pj(r, availability="paid", rtr=False, store=[{"name": "Steam", "gameurl": "https://store.steampowered.com/app/1/", "developerurl": "https://example.org/"}])),
     ("PortMaster's own patcher sourced", both(insert('export PATCHER_FILE="$GAMEDIR/tools/patchscript"\nsource "$controlfolder/utils/patcher.txt"\n'), write("testgame/tools/patchscript", '#!/bin/bash\n[ -f a ] || { echo "Patching process failed!"; exit 1; }\n'))),
     ("runtime mounted and used", both(lambda r: pj(r, runtime=["weston_pkg_0.2.squashfs"]), insert('weston_dir=/tmp/weston\n$ESUDO mount "$controlfolder/libs/weston_pkg_0.2.squashfs" "${weston_dir}"\n$ESUDO $weston_dir/westonwrap.sh headless noop kiosk crusty_x11egl\n'))),
     ("taskset through PortMaster's helper", insert('source "$controlfolder/tasksetter"\n')),

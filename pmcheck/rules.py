@@ -383,6 +383,10 @@ def port_json(port):
     # of an arch the port doesn't list (armhf next to aarch64) only need the 32-bit userland's own glibc
     allg = [(i["glibc"], p, i["arch"]) for p, i in elves(port) if i["glibc"]]
     need = [(g, p) for g, p, a in allg if not arch or a in arch]
+    fam = {}
+    for g, p in need:   # "dcrt" next to "dcrt-glibc2.28": the script runs the second one on a system too old for the first
+        fam.setdefault(re.sub(r"[-_.]glibc\d+(?:\.\d+)*", "", p.name), []).append((g, p))
+    need = [x for v in fam.values() for x in ([min(v, key=lambda y: version_tuple(y[0]))] if len(v) > 1 and any(re.search(r"glibc\d", q.name) for _, q in v) else v)]
     other = [(g, p) for g, p, a in allg if arch and a not in arch]
     if other and not armhf_glibc:   # the script reads the 32-bit glibc version before choosing that build
         otop, ofile = max(other, key=lambda x: version_tuple(x[0]))
@@ -947,6 +951,10 @@ def licences(port):
     lic = next((d for d in port.gamedir.iterdir() if d.is_dir() and d.name.lower() in ("licenses", "license", "licences", "licence")), None)
     pj = json_load(port)
     attr = (pj.get("attr") or {}) if isinstance(pj, dict) else {}
+    if attr.get("availability") == "paid" and not attr.get("store"):
+        yield Finding("port.json.store", INFO, 'availability is "paid" but store is empty. The store page of a game that is sold goes in port.json\'s `store` list '
+                      "(278 of the 292 paid ports in the catalog have one), so players can find where to buy it.", file=port.rel(port.meta_file("port.json")) if port.meta_file("port.json") else "port.json",
+                      fix='"store": [{"name": "Steam", "gameurl": "https://store.steampowered.com/app/<id>/", "developerurl": "https://<developer site>/"}]')
     if attr.get("rtr") is True and attr.get("availability") == "paid":
         # rtr = everything ships with the port; paid = the player buys and copies in the game files
         yield Finding("port.json.rtr", ERROR, 'rtr is true but availability is "paid": the player supplies the game files, so the port is not ready to run.',
@@ -1568,6 +1576,24 @@ def script_hygiene(port):
                                   "0 of the 262 merged scripts that mount a runtime do this.", file=f, line=n,
                                   fix=f"Drop the mount and the umount, and take `{rt}.squashfs` out of port.json `runtime`; or start the game from the runtime.")
                     break
+            gp = next(((n, l) for n, l in code if re.search(r"=\$\(\s*\"?\$\{?GAMEDIR\}?/[\w.-]+\"?[^)]*2>&1\s*\)", l)), None)
+            if gp and re.search(r"glibc", body, re.I) and "CFW_GLIBC" not in body and "ld-linux" not in body:
+                yield Finding("sh.glibc-probe", WARN, f"The script finds out whether the system's glibc is new enough by running its own program (`{gp[1].strip()[:70]}`, line {gp[0]}) and reading what the loader says. "
+                              "It costs a start of the program on every launch and depends on the wording of the loader's error. For the native build device_info.txt (sourced by control.txt) already "
+                              "sets `$CFW_GLIBC` (238 for glibc 2.38; merged descent and descent2 test it with `[ $CFW_GLIBC -lt 234 ]`); for a 32-bit build the Unity template reads the 32-bit loader's "
+                              "version instead (`/lib/ld-linux-armhf.so.3 --version`). None of the 1428 merged scripts starts its own program as the test.",
+                              file=f, line=gp[0], fix='Native build: `[ "${CFW_GLIBC:-0}" -ge 238 ] 2>/dev/null || BINARY=<build for older glibc>`. 32-bit build: read `/lib/ld-linux-armhf.so.3 --version`, as the Unity template does.')
+            st = [(n, l) for n, l in code if re.search(r"(?:grep\s+-q|sed\s+-n)\s+['\"]s?/?\^\w+=", l) and re.search(r"settings|\.(txt|cfg|ini|conf)\b", l)]
+            if len(st) >= 3:
+                keys = []
+                for _, l in st:
+                    k = re.search(r"\^(\w+)=", l)
+                    if k and k.group(1) not in keys:
+                        keys.append(k.group(1))
+                yield Finding("sh.settings-parser", INFO, f"{len(st)} lines read options from a settings file into environment variables ({', '.join(keys[:6])}), and the script makes the file when it is missing "
+                              "(line " + str(st[0][0]) + "). None of the merged scripts parses its own settings file: the game reads its configuration itself. A game you build can read "
+                              "`settings.txt` directly, which also keeps the list of options in one place.", file=f, line=st[0][0],
+                              fix="Let the runtime read settings.txt (and write the defaults), and keep only what the script has to set before the game starts.")
             pf = next(((n, l) for n, l in code if re.match(r"(?:export\s+)?PATCHER_FILE=", l.strip())), None)
             if pf and not any(re.search(r"utils/patcher\.txt", l) for _, l in code):
                 own = next((re.match(r"[\"']?\$\{?GAMEDIR\}?/([\w.-]+)", l.strip()).group(1) for _, l in code
@@ -1679,6 +1705,36 @@ def helper_copy(port):
 
 _PLACEHOLDER = re.compile(r"\b(?:PORTER_NAME|PROJECT_URL|YOUR_NAME|YOUR_HANDLE|GAME_NAME|PORT_NAME|TODO-[\w-]+)\b|<(?:porter|project|game)[ _-](?:name|url)>", re.I if False else 0)
 
+
+
+_DRM_WORDING = re.compile(r"\bdecrypt\w*|\bjail-?break\w*|\bnonpdrm\b|\bzrif\b|\.rif\b|\blicen[cs]e key\b|\bdrm (?:removal|bypass)\b", re.I)
+
+
+@check
+def drm_wording(port):
+    """Instructions that have the player decrypt the game's files: the hard rules say a port never removes or works around encryption or DRM."""
+    if port.gamedir is None:
+        return
+    pj = json_load(port)
+    attr = (pj.get("attr") or {}) if isinstance(pj, dict) else {}
+    sources = [(port.rel(port.meta_file("port.json")) if port.meta_file("port.json") else "port.json", " ".join(str(attr.get(k) or "") for k in ("inst", "inst_md", "desc")))]
+    readme = port.meta_file("README.md")
+    if readme:
+        sources.append((port.rel(readme), port.read_text(readme)))
+    for sc in port.scripts:
+        sources.append((port.rel(sc), script_text(port, sc)))
+    gd = port.gamedir / "gamedata"
+    if gd.is_dir():
+        sources += [(port.rel(q), port.read_text(q)) for q in sorted(gd.iterdir()) if q.is_file() and q.suffix.lower() in (".txt", ".md") and q.stat().st_size < 50_000]
+    for rel, text in sources:
+        m = _DRM_WORDING.search(text)
+        if m:
+            around = re.sub(r"\s+", " ", text[max(0, m.start() - 50):m.end() + 40]).strip()
+            yield Finding("port.drm-wording", WARN, f"{rel} asks the player for decrypted game data (\"...{around}...\"). The hard rules: a port never removes, patches or works around "
+                          "encryption or other DRM, and its instructions describe one legitimate way to get the files. Data the player has to decrypt first means the protection is removed "
+                          "before the port sees it. None of the 1526 ports in the catalog words it this way; the crew decides whether it is acceptable.",
+                          file=rel, fix="Describe a source that gives usable files as they are (the store's own download, the disc, a plain copy from the player's own device), or ask the crew first.")
+            break
 
 @check
 def placeholders(port):
@@ -1815,7 +1871,7 @@ def script_platform(port):
                           "UnofficialOS and Batocera that file then points PipeWire at the 32-bit plugins in /usr/lib32 (213 merged ports set it); without it the game has no sound there." + late,
                           file=f, line=runs32 or lib32,
                           fix='export PORT_32BIT="Y" before the mod_ line (only on the 32-bit route when the script picks one); then no SDL_AUDIODRIVER override is needed.')
-        probe = next(((n, l) for n, l in code if re.search(r"-[edfx]\s+\"?/(usr/)?lib(32\b|/ld-linux-armhf\.so\.3)", l)), None)
+        probe = next(((n, l) for n, l in code if re.search(r"-[edfx]\s+\"?/(usr/)?lib(32\b(?!/lib\w)|/ld-linux-armhf\.so\.3)", l)), None)
         if probe and "DEVICE_HAS_ARMHF" not in body:
             yield Finding("sh.has-armhf", INFO, "The script looks for a 32-bit userland itself; device_info.txt (sourced by control.txt) already sets $DEVICE_HAS_ARMHF from four paths.",
                           file=f, line=probe[0], fix='[ "$DEVICE_HAS_ARMHF" = Y ] (keep a glibc version test if the 32-bit build needs a newer one)')
@@ -2068,7 +2124,12 @@ def _script(port, s):
         more = f" (also lines {', '.join(str(n) for n, _ in libgl_set[1:6])})" if len(libgl_set) > 1 else ""
         yield Finding("sh.libgl-manual", WARN, f"The script sets or unsets gl4es' LIBGL_ES/GL/FB/EGL/GLES itself{more}; libgl_${{CFW_NAME}}.txt sets them per device (or skips gl4es on purpose).",
                       file=f, line=libgl_set[0][0], fix="Source libgl_${CFW_NAME}.txt (libgl_default.txt fallback) from $GAMEDIR and drop the manual lines.")
-    probes = grep(r"/sys/(module|bus/platform/drivers)/(panfrost|mali|lima|msm|adreno)|libmali[^\s\"']*\.so|/dev/mali")
+    probes_all = grep(r"/sys/(module|bus/platform/drivers)/(panfrost|mali|lima|msm|adreno)|libmali[^\s\"']*\.so|/dev/mali")
+    probes = [x for x in probes_all if not re.match(r"\s*(echo|printf)\b", x[1])]
+    if probes_all and not probes:
+        yield Finding("sh.gpu-probe", INFO, f"The script lists GPU devices and libraries for its log (line {probes_all[0][0]}). It changes nothing, but it is a dump of what the CFW's libgl_*.txt / "
+                      "mod_*.txt already decide; log.txt of the CFW's own scripts and `get_controls` output usually answer a bug report.", file=f, line=probes_all[0][0],
+                      fix="Keep one line if a bug report needs it, or drop the dump.")
     if probes:
         more = f" (also lines {', '.join(str(n) for n, _ in probes[1:6])})" if len(probes) > 1 else ""
         yield Finding("sh.gpu-probe", WARN, f"The script probes for GPU drivers (Panfrost/Mali/libmali){more}; picking the GPU stack is the CFW's job (its libgl_*.txt / mod_*.txt).",
@@ -2112,7 +2173,7 @@ def _script(port, s):
     # every libgl_*.txt sets LIBGL_ES in exactly the branch that puts gl4es on LD_LIBRARY_PATH, so either guard works
     gl_guard = '":$LD_LIBRARY_PATH:"' in body or re.search(r"(\[\[?|test)\s+(-n\s+|!\s+-z\s+)?\"?\$\{?LIBGL_ES\}?\"?", body)
     gl_exports = grep(r"export\s+SDL_VIDEO_(GL|EGL)_DRIVER")
-    sys_gles = [(n, l) for n, l in gl_exports if re.search(r"_DRIVER=[\"']?lib(GLESv2|GLESv1_CM|EGL)\.so[\d.]*[\"']?\s*$", l)]
+    sys_gles = [(n, l) for n, l in gl_exports if re.search(r"_DRIVER=[\"']?(?:/(?:usr/)?lib[\w./-]*/)?lib(GLESv2|GLESv1_CM|EGL)\.so[\d.]*[\"']?\s*$", l)]
     for n, l in sys_gles:
         yield Finding("sh.gl-driver-gles", INFO, "SDL_VIDEO_GL/EGL_DRIVER points at the device's own GLES/EGL library; SDL already loads it for a GLES context, "
                       "and an unversioned .so name (a dev symlink) is often missing on device, so SDL ignores it and falls back.",
