@@ -1568,6 +1568,16 @@ def script_hygiene(port):
                                   "0 of the 262 merged scripts that mount a runtime do this.", file=f, line=n,
                                   fix=f"Drop the mount and the umount, and take `{rt}.squashfs` out of port.json `runtime`; or start the game from the runtime.")
                     break
+            pf = next(((n, l) for n, l in code if re.match(r"(?:export\s+)?PATCHER_FILE=", l.strip())), None)
+            if pf and not any(re.search(r"utils/patcher\.txt", l) for _, l in code):
+                own = next((re.match(r"[\"']?\$\{?GAMEDIR\}?/([\w.-]+)", l.strip()).group(1) for _, l in code
+                            if re.search(r"-f\s+[\"']?\$\{?PATCHER_FILE", l) and re.match(r"[\"']?\$\{?GAMEDIR\}?/[\w.-]+", l.strip())), None)
+                yield Finding("sh.own-patcher", WARN, f"The script sets `PATCHER_FILE` but never sources PortMaster's patcher (`source \"$controlfolder/utils/patcher.txt\"`)"
+                              + (f"; it starts its own program, `{own}`, instead" if own else "") + ". All 145 merged scripts that use a patchscript source `utils/patcher.txt`. "
+                              "PortMaster's patcher shows the progress, asks the questions, reads the failure marker and is updated with PortMaster; "
+                              "a copy of its screen shipped with the port has to be kept in step by the porter and is one more binary to review.",
+                              file=f, line=pf[0],
+                              fix='Set `PATCHER_FILE`, `PATCHER_GAME` and `PATCHER_TIME`, then `source "$controlfolder/utils/patcher.txt"`, as the Patcher template does.')
             um = next(((n, l) for n, l in code if re.match(r"umask\s+\d+", l)), None)
             if um:
                 yield Finding("sh.umask", WARN, f"`{um[1][:40]}` (line {um[0]}) changes the file mode for everything the script and the game create. None of the "
