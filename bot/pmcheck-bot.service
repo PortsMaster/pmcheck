@@ -7,7 +7,7 @@ After=network-online.target
 Restart=on-failure
 RestartSec=30
 ExecStartPre=-/usr/bin/podman rm -f pmcheck-bot
-ExecStart=/usr/bin/podman run --name pmcheck-bot --rm \
+ExecStart=/usr/bin/podman run --name pmcheck-bot --rm --init \
     --env-file %h/.config/pmcheck-bot.env \
     --read-only --tmpfs /tmp:rw,size=8g,mode=1777 \
     --cap-drop=ALL --security-opt no-new-privileges \

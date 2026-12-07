@@ -179,7 +179,7 @@ def _git(cwd, *args, timeout=300, data=None):
            "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/true", "LC_ALL": "C"}
     cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.symlinks=false", "-c", "core.autocrlf=false",
            "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always",
-           "-c", "advice.detachedHead=false", *args]
+           "-c", "advice.detachedHead=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args]
     try:
         r = subprocess.run(cmd, cwd=cwd, env=env, input=data, capture_output=True, timeout=timeout)
     except FileNotFoundError:
