@@ -207,6 +207,7 @@ MUTATIONS = [
     ('changed copy of gmKtool.py', write("testgame/tools/gmKtool.py", "print('my own version')\n"), 'files.helper-changed', 'INFO'),
     ("PortMaster header with its own muOS branch", lambda r: sh(r, lambda s: s.replace('else\n  controlfolder="/roms/ports/PortMaster"', 'elif [ -f "/mnt/mmc/MUOS/PortMaster/control.txt" ]; then\n  controlfolder="/mnt/mmc/MUOS/PortMaster"\nelse\n  controlfolder="/roms/ports/PortMaster"', 1)), "sh.header-modified", "WARN"),
     ("get_controls result kept", lambda r: sh(r, lambda s: s.replace("get_controls\n", "get_controls\ncontrols_status=$?\n", 1)), "sh.controls-status", "WARN"),
+    ("game exit code kept and returned", lambda r: sh(r, lambda s: s.replace("\n./testgame.aarch64\n", "\n./testgame.aarch64\nstatus=$?\n", 1).replace("pm_finish\n", 'pm_finish\nexit "$status"\n', 1)), "sh.exit-status", "INFO"),
     ("umask in the launch script", insert("umask 077\n"), "sh.umask", "WARN"),
     ("GAMEDIR found by a search loop", lambda r: sh(r, lambda s: s.replace("GAMEDIR=/$directory/ports/testgame\n", 'GAMEDIR=/$directory/ports/testgame\nif [ ! -f "$GAMEDIR/gmloader.json" ]; then\n  for parent in "$PWD" "$PWD/../ports"; do\n    [ -d "$parent/testgame" ] && GAMEDIR="$parent/testgame"\n  done\nfi\n', 1)), "sh.gamedir-search", "WARN"),
     ("log through a head -c pipeline", insert('exec > >({ head -c 262144; cat >/dev/null; } > "$GAMEDIR/log.txt") 2>&1\n'), "sh.log-pipeline", "WARN"),

@@ -1530,6 +1530,17 @@ def script_hygiene(port):
                                   f"{data.PORT_FILES['scripts']} merged scripts does this. `get_controls` sets up the controls and the script does not need its exit code: "
                                   "a failure there shows as a game without controls, and the port keeps running on every PortMaster version the other ports support.",
                                   file=f, line=nxt[0], fix="Call `get_controls` on its own line, as the template does, and drop the status checks.")
+            gcl = {n for n, _ in gc}
+            for i, (n, l) in enumerate(code):
+                m = re.match(r"(\w+)=\$\?$", l.strip())
+                if not m or (i and code[i - 1][0] in gcl):
+                    continue
+                ex = next(((en, el) for en, el in code[i + 1:] if re.match(r"exit\s+\"?\$\{?%s\}?\"?\s*$" % m.group(1), el.strip())), None)
+                if ex:
+                    yield Finding("sh.exit-status", INFO, f"The script keeps the game's exit code (`{l.strip()}`, line {n}) and returns it at the end (`{ex[1].strip()}`, line {ex[0]}). "
+                                  "Nothing that starts a port reads that code, and the template ends with `pm_finish`.",
+                                  file=f, line=n, fix=f"Delete `{l.strip()}` and `{ex[1].strip()}`.")
+                    break
             gd = [(n, l) for n, l in code if re.search(r"(?:^|&&\s*|;\s*|\bthen\s+)(?:export\s+)?GAMEDIR=", l.strip())]
             if len(gd) > 1:
                 yield Finding("sh.gamedir-search", WARN, f"The script looks for its own game folder: `GAMEDIR` is set a second time, e.g. from a search loop (line {gd[-1][0]}). "
