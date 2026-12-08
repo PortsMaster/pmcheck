@@ -1537,7 +1537,7 @@ def script_hygiene(port):
                     continue
                 ex = next(((en, el) for en, el in code[i + 1:] if re.match(r"exit\s+\"?\$\{?%s\}?\"?\s*$" % m.group(1), el.strip())), None)
                 if ex:
-                    yield Finding("sh.exit-status", INFO, f"The script keeps the game's exit code (`{l.strip()}`, line {n}) and returns it at the end (`{ex[1].strip()}`, line {ex[0]}). "
+                    yield Finding("sh.exit-status", WARN, f"The script keeps the game's exit code (`{l.strip()}`, line {n}) and returns it at the end (`{ex[1].strip()}`, line {ex[0]}). "
                                   "Nothing that starts a port reads that code, and the template ends with `pm_finish`.",
                                   file=f, line=n, fix=f"Delete `{l.strip()}` and `{ex[1].strip()}`.")
                     break
@@ -2070,6 +2070,37 @@ def _script(port, s):
             what = f"{len(blank)} blank binding{'s' if len(blank) != 1 else ''}" if blank else "no bindings"
             yield Finding("sh.gptokeyb-classic", WARN, f"Classic gptokeyb with {port.rel(target)}, which has {what}. Blank values don't unbind: classic gptokeyb's compiled-in default keys stay active (double input).",
                           file=f, line=n, fix=f'Use gptokeyb2: $GPTOKEYB2 "<binary>" & with no -c for the kill switch alone, or an .ini that maps only what is needed.')
+    # The kill-switch name: gptokeyb runs `pkill -9 '<name>'` against the 15-character comm, so a plain name is enough
+    for n, l in grep(r"^\s*\$\{?GPTOKEYB2?\}?\"?\s"):
+        try:
+            toks = shlex.split(re.sub(r"^\s*\$\{?GPTOKEYB2?\}?\"?\s+", "", l), comments=True, posix=False)
+        except ValueError:
+            continue
+        name, skip = None, False
+        for t in toks:
+            if skip:
+                skip = False
+            elif t.startswith("-"):
+                skip = t == "-c"
+            elif t in ("&", ">", "2>&1") or t.startswith((">", "2>", "&")):
+                break
+            else:
+                name = t
+                break
+        if not name:
+            continue
+        lit = name.strip("\"'")
+        if "$(" in lit or "`" in lit:
+            continue
+        if re.search(r"[\^\[\]*|\\]|\$(?![{\w])|\.\*", lit):
+            yield Finding("sh.gptokeyb-name", WARN, f"The kill-switch name `{name}` is a regex. gptokeyb2 hands it to `pkill`, which already matches part of the process name, "
+                          "and in gptokeyb2's `-X` mode it is matched against the whole command line, where anchors like `^`/`$` never match. "
+                          "The template and the merged ports pass a plain name.",
+                          file=f, line=n, fix=f'$GPTOKEYB2 "{re.sub(r"[^A-Za-z0-9_.-]", "", lit.split("[")[0]) or "<binary>"}" &')
+    for n, l in grep(r"^\s*mkdir\s+(?:-\w+\s+)*[^|;&]*\|\|"):
+        yield Finding("sh.mkdir-guard", WARN, f"`{l.strip()[:70]}` treats `mkdir` inside the port's own folder as something that can fail. The template calls `mkdir -p` on its own line.",
+                      file=f, line=n, fix='mkdir -p "$GAMEDIR/conf"')
+        break
     # Old end-of-script cleanup that pm_finish does itself (gptokeyb kills are sh.kill-gptokeyb)
     tail_rx = re.compile(r"\s*($|fi\b|\}|exit\b|pm_finish\b|unset\s|printf\s|if\s+command\s+-v\s+systemctl|.*\boga_events\b|.*\b(kill|pkill|killall)\b.*gptokeyb)")
     tail_from = len(code)
