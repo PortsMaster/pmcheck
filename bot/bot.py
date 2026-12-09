@@ -1,4 +1,4 @@
-"""Discord bot: admin-only /checkport <url> -> pmcheck report (rules + Gemini advisory).
+"""Discord bot: admin-only /checkport <url> and the "Check port" message app -> pmcheck report (rules + Gemini advisory).
 
 Env (see config.example.env):
   DISCORD_TOKEN, GUILD_ID, ADMIN_ROLE_IDS (comma separated), GEMINI_API_KEY,
@@ -10,6 +10,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -33,6 +34,8 @@ ADMIN_ROLES = {int(x) for x in os.environ.get("ADMIN_ROLE_IDS", "").split(",") i
 MAX_BYTES = int(os.environ.get("MAX_DOWNLOAD_MB", "1024")) * 1024 * 1024
 DEADLINE = min(int(os.environ.get("CHECK_DEADLINE", "780")), 840)   # the interaction token lasts 15 minutes
 RULES_RESERVE = 90   # seconds kept back for a rules-only run when the AI review runs out of time
+MAX_ZIPS = 3   # zips checked from one message, as with PR ports
+MESSAGE_LINK = re.compile(r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)/?")
 
 intents = discord.Intents.none()
 intents.guilds = True
@@ -115,26 +118,85 @@ async def check_target(target, workdir, pr, end, pr_files=None):
     return result
 
 
-@tree.command(name="checkport", description="Check a PortMaster port zip against the packaging guidelines", guild=GUILD)
-@app_commands.describe(url="Port .zip link (Discord attachment or GitHub) or a PortMaster-New / PortMaster-MV-New pull request link")
-@app_commands.default_permissions(manage_messages=True)
-@app_commands.guild_only()
-async def checkport(inter: discord.Interaction, url: str):
-    prn = ghpr.pr_number(url)
-    name = f"PR #{prn}" if prn else (Path(urlparse(url).path).name or "?")
-    log(f"/checkport {name} by {inter.user}")
+def message_link(url):
+    """(guild, channel, message) IDs of a Discord message link, else None."""
+    m = MESSAGE_LINK.fullmatch(url.strip())
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def zip_attachments(message):
+    return [a.url for a in message.attachments if a.filename.lower().endswith(".zip")]
+
+
+async def linked_zips(link):
+    """The .zip attachment links of a linked message, fetched fresh (the URLs come back newly signed)."""
+    guild_id, channel_id, message_id = link
+    try:
+        msg = await client.get_partial_messageable(channel_id, guild_id=guild_id).fetch_message(message_id)
+    except discord.NotFound:
+        raise ValueError("that message no longer exists, or the bot can't see its channel")
+    except discord.Forbidden:
+        raise ValueError("the bot can't read that channel (it needs View Channel and Read Message History there)")
+    zips = zip_attachments(msg)
+    if zips:
+        return zips
+    if not msg.attachments and not msg.content and not msg.embeds:
+        raise ValueError("the bot sees that message as empty: it needs the Message Content intent to read attachments "
+                         "from a link. The **Check port** app on the message itself works without it")
+    raise ValueError("that message has no .zip attachment")
+
+
+async def gate(inter):
+    """Admin and one-check-at-a-time checks; True when the check may start."""
     if not is_admin(inter.user):
         log("  rejected: not an admin")
         await inter.response.send_message("This command is for PortMaster admins.", ephemeral=True)
-        return
-    if not prn and not url_ok(url):
-        log(f"  rejected: host {urlparse(url).hostname}")
-        await inter.response.send_message("Send a port .zip link (Discord attachment or GitHub release asset) or a PortMaster-New / PortMaster-MV-New pull request link.", ephemeral=True)
-        return
+        return False
     if lock.locked():
         log("  rejected: another check is running")
         await inter.response.send_message("A check is already running, try again in a minute.", ephemeral=True)
+        return False
+    return True
+
+
+@tree.command(name="checkport", description="Check a PortMaster port zip against the packaging guidelines", guild=GUILD)
+@app_commands.describe(url="Port .zip link (Discord attachment or GitHub), a link to a Discord message with a .zip attached, or a PortMaster-New / PortMaster-MV-New pull request link")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.guild_only()
+async def checkport(inter: discord.Interaction, url: str):
+    url = url.strip()
+    prn = ghpr.pr_number(url)
+    link = message_link(url)
+    name = f"PR #{prn}" if prn else f"message {link[2]}" if link else (Path(urlparse(url).path).name or "?")
+    log(f"/checkport {name} by {inter.user}")
+    if link and link[0] != GUILD.id:
+        log("  rejected: message in another server")
+        await inter.response.send_message("Link a message from this server.", ephemeral=True)
         return
+    if not prn and not link and not url_ok(url):
+        log(f"  rejected: host {urlparse(url).hostname}")
+        await inter.response.send_message("Send a port .zip link (Discord attachment or GitHub release asset), a link to a Discord message with a .zip attached, or a PortMaster-New / PortMaster-MV-New pull request link.", ephemeral=True)
+        return
+    if await gate(inter):
+        await run_check(inter, url, prn=prn, link=link)
+
+
+@tree.context_menu(name="Check port", guild=GUILD)
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.guild_only()
+async def checkport_message(inter: discord.Interaction, message: discord.Message):
+    log(f"Check port on message {message.id} by {inter.user}")
+    zips = zip_attachments(message)
+    if not zips:
+        log("  rejected: no .zip attachment")
+        await inter.response.send_message("That message has no .zip attachment.", ephemeral=True)
+        return
+    if await gate(inter):
+        await run_check(inter, message.jump_url, zips=zips)
+
+
+async def run_check(inter, url, prn=None, link=None, zips=None):
+    """Download and check a PR, a message's zips or one zip link, then post the report."""
     await inter.response.defer(thinking=True)
     async with lock:
         tmp = Path(tempfile.mkdtemp(prefix="pmbot-"))
@@ -148,8 +210,15 @@ async def checkport(inter: discord.Interaction, url: str):
                 pr_files = tmp / "pr-files.txt"
                 pr_files.write_text("\n".join(info.get("files", [])) + "\n")
             else:
-                targets, title = [tmp / "port.zip"], None
-                size = await download(url, targets[0])
+                title = None
+                if link:
+                    zips = await linked_zips(link)
+                zips = zips or [url]
+                if len(zips) > MAX_ZIPS:
+                    raise ValueError(f"that message has {len(zips)} zips; the bot checks up to {MAX_ZIPS} at a time")
+                targets = [tmp / ("port.zip" if len(zips) == 1 else f"port-{i + 1}.zip") for i in range(len(zips))]
+                for z, target in zip(zips, targets):
+                    await download(z, target)
             log(f"  downloaded in {time.monotonic() - t0:.0f}s; running rules + AI review")
             results, mds = [], []
             for i, target in enumerate(targets):
@@ -162,7 +231,7 @@ async def checkport(inter: discord.Interaction, url: str):
                 ai = result.get("ai")
                 ai_state = f"{len(ai)} AI notes" if isinstance(ai, list) else (ai or "no AI")
                 log(f"  {result['port']} done in {time.monotonic() - t1:.0f}s: {c['ERROR']} errors, {c['WARN']} warnings, {c['INFO']} notes; {ai_state}")
-        except (ValueError, TimeoutError, asyncio.TimeoutError, aiohttp.ClientError, json.JSONDecodeError) as e:
+        except (ValueError, TimeoutError, asyncio.TimeoutError, aiohttp.ClientError, json.JSONDecodeError, discord.HTTPException) as e:
             log(f"  failed: {e}")
             await inter.followup.send(f"❌ Check failed: {e}")
             return

@@ -25,11 +25,11 @@ The tag is also what the PR workflow pins later.
 2. **Bot** tab:
    - Choose **Reset Token**, then copy the token. Discord shows it once; it becomes `DISCORD_TOKEN`.
    - Turn **Public Bot** off, so only you can invite it.
-   - Leave all three **Privileged Gateway Intents** off. The bot doesn't need them.
+   - Under **Privileged Gateway Intents**, turn on **Message Content Intent** only. `/checkport` needs it to read the attachments of a linked message. Leave the other two off. The **Check port** message app works without it.
 3. **Installation** tab: set **Install Link** to *None*.
 4. **OAuth2 → URL Generator**:
    - Scopes: `bot` and `applications.commands`.
-   - Bot permissions: `View Channels`, `Send Messages`, `Attach Files`.
+   - Bot permissions: `View Channels`, `Send Messages`, `Attach Files`, `Read Message History` (the last one is needed to fetch a linked message).
    - Open the generated URL, pick the PortMaster server, and choose **Authorize**.
 
 ## 3. Collect the server and role IDs
@@ -129,10 +129,11 @@ The service restarts on failure and starts again on reboot, because of the linge
 1. **Admin:** run `/checkport url:<link to a port zip>`.
    - To get a link, right-click a zip attachment in Discord and choose **Copy Link**. A GitHub release asset link also works.
    - After 10 to 60 seconds the bot posts the report once: inline when it's short, otherwise a one-line headline with `pmcheck-<port>.md` attached. The AI review is the last section.
-2. **A PR:** `/checkport url:https://github.com/PortsMaster/PortMaster-New/pull/<number>`. The bot downloads every port folder the PR adds or changes (`ports/<name>/`, at the PR's latest commit, up to 3 ports) and checks it with the strict PR layout. The report starts with the PR title.
-3. **Non-admin account:** the command is hidden, or answers *"This command is for PortMaster admins."*
-4. **A link from another site, or a GitHub page that is not a PR:** the bot answers *"Send a port .zip link (Discord attachment or GitHub release asset) or a PortMaster-New pull request link."*
-5. **darkspasm as a check:** the original zip gives 1 error (`min_glibc`), 1 warning (duplicate `r1` in the hotkey section) and 1 note.
+2. **A message:** on a message with a port zip attached, open the message menu (right-click on desktop; long-press on mobile), then choose **Apps → Check port**. Or copy the message's link (**Copy Message Link**) and run `/checkport url:<message link>`. The bot checks every `.zip` attached to the message, up to 3. This is the way to go on Discord mobile, which can't copy attachment links.
+3. **A PR:** `/checkport url:https://github.com/PortsMaster/PortMaster-New/pull/<number>`. The bot downloads every port folder the PR adds or changes (`ports/<name>/`, at the PR's latest commit, up to 3 ports) and checks it with the strict PR layout. The report starts with the PR title.
+4. **Non-admin account:** the command is hidden, or answers *"This command is for PortMaster admins."*
+5. **A link from another site, or a GitHub page that is not a PR:** the bot answers *"Send a port .zip link (Discord attachment or GitHub release asset), a link to a Discord message with a .zip attached, or a PortMaster-New / PortMaster-MV-New pull request link."*
+6. **darkspasm as a check:** the original zip gives 1 error (`min_glibc`), 1 warning (duplicate `r1` in the hotkey section) and 1 note.
 
 To follow checks live on the server: `journalctl --user -u pmcheck-bot -f`. Each check logs who ran it, the download, and the result:
 ```
@@ -145,7 +146,7 @@ To follow checks live on the server: `journalctl --user -u pmcheck-bot -f`. Each
 If the report shows `AI review unavailable (HTTP 429, rate limited)`, the free-tier limit was hit. The rules report is still complete.
 
 ## 11. Optional: lock the command down further in Discord
-Go to **Server Settings → Integrations → PortMaster Checker → /checkport**. There you can limit the command to the admin roles and to a single channel such as `#port-check`. This works on top of the role check in the bot's code.
+Go to **Server Settings → Integrations → PortMaster Checker → /checkport** (and **Check port**). There you can limit each command to the admin roles and to a single channel such as `#port-check`. This works on top of the role check in the bot's code.
 
 ## 12. Updating
 **Rules, prompt or bot code:**
@@ -163,7 +164,10 @@ systemctl --user restart pmcheck-bot
 | `/checkport` not in the command list | The commands sync to the guild at startup. Check `GUILD_ID`, restart, then reload Discord with Ctrl+R. |
 | `KeyError: 'DISCORD_TOKEN'` | The env file wasn't passed; check the path in the service file. |
 | `Improper token has been passed` | The token was reset or mistyped; reset it again in step 2. |
-| `download failed: HTTP 404/403` | The Discord attachment link expired (they're signed for about 24 h); copy a fresh link. |
+| `download failed: HTTP 404/403` | The Discord attachment link expired (they're signed for about 24 h); copy a fresh link, or link the message instead (the bot fetches fresh attachment links). |
+| `the bot sees that message as empty` | **Message Content Intent** is off (step 2). Turn it on in the Developer Portal; no restart is needed. Or use **Apps → Check port** on the message. |
+| `the bot can't read that channel` / `the bot can't see its channel` | Give the bot **View Channel** and **Read Message History** in that channel or thread, or use **Apps → Check port** on the message. |
+| **Check port** missing from the message's **Apps** menu | Same as `/checkport` missing: the commands sync at startup; restart, then reload Discord. |
 | `check timed out` / "AI review skipped (time limit)" | Download plus checks have to finish inside Discord's 15 minutes (`CHECK_DEADLINE`, max 840 s). The journal shows "downloaded in Ns" and "done in Ns" per port. |
 | `AI review skipped: no GEMINI_API_KEY` | The key is missing from the env file. |
 | `AI review unavailable (HTTP 503 ...)` | Google's free Flash model is overloaded. The bot retries twice (5 s, 20 s), then falls back to `gemini-flash-lite-latest` (`PMCHECK_GEMINI_FALLBACK`, empty disables it). If all fail, run the check again later; the rules report is complete either way. |

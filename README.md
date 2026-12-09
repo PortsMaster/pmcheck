@@ -3,7 +3,7 @@
 A static packaging checker for PortMaster ports. It only parses files and runs `readelf`/`objdump`/`shellcheck`, and never executes port code.
 
 - **Library + CLI**: `pmcheck <zip|folder|PR link> [--pr] [--format md|json|github] [--ai] [--warn-only]`. Testing zips accept either layout; `--pr` enforces the PortMaster-New layout. A `https://github.com/PortsMaster/PortMaster-New/pull/<n>` link downloads and checks the ports that PR touches.
-- **Discord bot**: `/checkport <url or PR link>`, admin roles only (rules + Gemini advisory review). Setup: `docs/bot-setup.md`.
+- **Discord bot**: `/checkport <zip, message or PR link>` and the **Check port** message app, admin roles only (rules + Gemini advisory review). Setup: `docs/bot-setup.md`.
 - **PR check**: `workflows/port_check.yaml` → copy it to `PortMaster-New/.github/workflows/`. Rules only.
 
 ## Run
@@ -40,4 +40,4 @@ podman build -t pmcheck-bot -f bot/Containerfile .
 cp bot/config.example.env ~/.config/pmcheck-bot.env   # fill in token, guild, admin role IDs, Gemini key
 cp bot/pmcheck-bot.service ~/.config/systemd/user/ && systemctl --user enable --now pmcheck-bot
 ```
-Discord app: bot scope + `applications.commands`, no privileged intents. The bot refuses to start without `ADMIN_ROLE_IDS`.
+Discord app: bot scope + `applications.commands`, Message Content intent (for message links) and Read Message History. The bot refuses to start without `ADMIN_ROLE_IDS`.
