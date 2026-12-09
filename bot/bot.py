@@ -1,4 +1,4 @@
-"""Discord bot: admin-only /checkport <url> -> pmcheck report (rules + Gemini advisory).
+"""Discord bot: admin-only /checkport <url> and the "Check port" message app -> pmcheck report (rules + Gemini advisory).
 
 Env (see config.example.env):
   DISCORD_TOKEN, GUILD_ID, ADMIN_ROLE_IDS (comma separated), GEMINI_API_KEY,
@@ -10,6 +10,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -26,7 +27,9 @@ from pmcheck import __version__, ghpr
 ALLOWED_HOSTS = {
     "cdn.discordapp.com", "media.discordapp.net",
     "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com", "codeload.github.com",
+    "drive.usercontent.google.com",
 }
+DRIVE_LINK = re.compile(r"https://drive\.google\.com/(?:file/d/([\w-]{20,})(?:/[^?#]*)?|(?:open|uc)\?(?:[^#]*&)?id=([\w-]{20,}))(?:[?&#].*)?")
 TOKEN = os.environ["DISCORD_TOKEN"]
 GUILD = discord.Object(id=int(os.environ["GUILD_ID"]))
 ADMIN_ROLES = {int(x) for x in os.environ.get("ADMIN_ROLE_IDS", "").split(",") if x.strip()}
@@ -47,6 +50,12 @@ def log(msg):
 
 def is_admin(member):
     return isinstance(member, discord.Member) and any(r.id in ADMIN_ROLES for r in member.roles)
+
+
+def drive_download(url):
+    """Direct download link for a Google Drive file share link, else None."""
+    m = DRIVE_LINK.fullmatch(url)
+    return f"https://drive.usercontent.google.com/download?id={m.group(1) or m.group(2)}&export=download&confirm=t" if m else None
 
 
 def url_ok(url):
@@ -115,26 +124,76 @@ async def check_target(target, workdir, pr, end, pr_files=None):
     return result
 
 
-@tree.command(name="checkport", description="Check a PortMaster port zip against the packaging guidelines", guild=GUILD)
-@app_commands.describe(url="Port .zip link (Discord attachment or GitHub) or a PortMaster-New / PortMaster-MV-New pull request link")
-@app_commands.default_permissions(manage_messages=True)
-@app_commands.guild_only()
-async def checkport(inter: discord.Interaction, url: str):
-    prn = ghpr.pr_number(url)
-    name = f"PR #{prn}" if prn else (Path(urlparse(url).path).name or "?")
-    log(f"/checkport {name} by {inter.user}")
-    if not is_admin(inter.user):
-        log("  rejected: not an admin")
-        await inter.response.send_message("This command is for PortMaster admins.", ephemeral=True)
-        return
-    if not prn and not url_ok(url):
-        log(f"  rejected: host {urlparse(url).hostname}")
-        await inter.response.send_message("Send a port .zip link (Discord attachment or GitHub release asset) or a PortMaster-New / PortMaster-MV-New pull request link.", ephemeral=True)
-        return
+def zip_attachments(message):
+    return [a.url for a in message.attachments if a.filename.lower().endswith(".zip")]
+
+
+def one_zip(zips):
+    """The single .zip of a message; the bot checks one port zip per message."""
+    if not zips:
+        raise ValueError("that message has no .zip attachment")
+    if len(zips) > 1:
+        raise ValueError(f"that message has {len(zips)} zips; attach one port zip per message")
+    return zips[0]
+
+
+async def admin(inter):
+    """False (and a private answer) when the user isn't a PortMaster admin."""
+    if is_admin(inter.user):
+        return True
+    log("  rejected: not an admin")
+    await inter.response.send_message("This command is for PortMaster admins.", ephemeral=True)
+    return False
+
+
+async def free(inter):
+    """False (and a private answer) when another check is running."""
     if lock.locked():
         log("  rejected: another check is running")
         await inter.response.send_message("A check is already running, try again in a minute.", ephemeral=True)
+        return False
+    return True
+
+
+@tree.command(name="checkport", description="Check a PortMaster port zip against the packaging guidelines", guild=GUILD)
+@app_commands.describe(url="Port .zip link (Discord attachment, GitHub or Google Drive) or a PortMaster-New / PortMaster-MV-New pull request link")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.guild_only()
+async def checkport(inter: discord.Interaction, url: str):
+    url = url.strip()
+    prn = ghpr.pr_number(url)
+    drive = drive_download(url)
+    name = f"PR #{prn}" if prn else "Google Drive file" if drive else (Path(urlparse(url).path).name or "?")
+    log(f"/checkport {name} by {inter.user}")
+    if not await admin(inter):
         return
+    if not prn and not drive and not url_ok(url):
+        log(f"  rejected: host {urlparse(url).hostname}")
+        await inter.response.send_message("Send a port .zip link (Discord attachment, GitHub release asset or Google Drive file) or a PortMaster-New / PortMaster-MV-New pull request link. On mobile, use Apps → Check port on the message with the zip.", ephemeral=True)
+        return
+    if await free(inter):
+        await run_check(inter, drive or url, prn=prn, drive=bool(drive))
+
+
+@tree.context_menu(name="Check port", guild=GUILD)
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.guild_only()
+async def checkport_message(inter: discord.Interaction, message: discord.Message):
+    log(f"Check port on message {message.id} by {inter.user}")
+    if not await admin(inter):
+        return
+    try:
+        url = one_zip(zip_attachments(message))
+    except ValueError as e:
+        log(f"  rejected: {e}")
+        await inter.response.send_message(f"{str(e)[0].upper()}{str(e)[1:]}.", ephemeral=True)
+        return
+    if await free(inter):
+        await run_check(inter, url)
+
+
+async def run_check(inter, url, prn=None, drive=False):
+    """Download and check a PR or one port zip, then post the report."""
     await inter.response.defer(thinking=True)
     async with lock:
         tmp = Path(tempfile.mkdtemp(prefix="pmbot-"))
@@ -149,7 +208,10 @@ async def checkport(inter: discord.Interaction, url: str):
                 pr_files.write_text("\n".join(info.get("files", [])) + "\n")
             else:
                 targets, title = [tmp / "port.zip"], None
-                size = await download(url, targets[0])
+                try:
+                    await download(url, targets[0])
+                except ValueError as e:
+                    raise ValueError(f"{e} (share the Drive file with \"Anyone with the link\")" if drive else str(e)) from None
             log(f"  downloaded in {time.monotonic() - t0:.0f}s; running rules + AI review")
             results, mds = [], []
             for i, target in enumerate(targets):

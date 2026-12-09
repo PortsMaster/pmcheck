@@ -127,12 +127,13 @@ The service restarts on failure and starts again on reboot, because of the linge
 
 ## 10. Test in Discord
 1. **Admin:** run `/checkport url:<link to a port zip>`.
-   - To get a link, right-click a zip attachment in Discord and choose **Copy Link**. A GitHub release asset link also works.
+   - To get a link, right-click a zip attachment in Discord and choose **Copy Link**. A GitHub release asset link or a Google Drive file link (shared with *Anyone with the link*) also works.
    - After 10 to 60 seconds the bot posts the report once: inline when it's short, otherwise a one-line headline with `pmcheck-<port>.md` attached. The AI review is the last section.
-2. **A PR:** `/checkport url:https://github.com/PortsMaster/PortMaster-New/pull/<number>`. The bot downloads every port folder the PR adds or changes (`ports/<name>/`, at the PR's latest commit, up to 3 ports) and checks it with the strict PR layout. The report starts with the PR title.
-3. **Non-admin account:** the command is hidden, or answers *"This command is for PortMaster admins."*
-4. **A link from another site, or a GitHub page that is not a PR:** the bot answers *"Send a port .zip link (Discord attachment or GitHub release asset) or a PortMaster-New pull request link."*
-5. **darkspasm as a check:** the original zip gives 1 error (`min_glibc`), 1 warning (duplicate `r1` in the hotkey section) and 1 note.
+2. **A message:** on a message with a port zip attached, open the message menu (right-click on desktop; long-press on mobile), then choose **Apps → Check port**. The message must have exactly one port `.zip` attached. This is the way to go on Discord mobile, which can't copy attachment links.
+3. **A PR:** `/checkport url:https://github.com/PortsMaster/PortMaster-New/pull/<number>`. The bot downloads every port folder the PR adds or changes (`ports/<name>/`, at the PR's latest commit, up to 3 ports) and checks it with the strict PR layout. The report starts with the PR title.
+4. **Non-admin account:** the command is hidden, or answers *"This command is for PortMaster admins."*
+5. **A link from another site, or a GitHub page that is not a PR:** the bot answers *"Send a port .zip link (Discord attachment, GitHub release asset or Google Drive file) or a PortMaster-New / PortMaster-MV-New pull request link. On mobile, use Apps → Check port on the message with the zip."*
+6. **darkspasm as a check:** the original zip gives 1 error (`min_glibc`), 1 warning (duplicate `r1` in the hotkey section) and 1 note.
 
 To follow checks live on the server: `journalctl --user -u pmcheck-bot -f`. Each check logs who ran it, the download, and the result:
 ```
@@ -145,7 +146,7 @@ To follow checks live on the server: `journalctl --user -u pmcheck-bot -f`. Each
 If the report shows `AI review unavailable (HTTP 429, rate limited)`, the free-tier limit was hit. The rules report is still complete.
 
 ## 11. Optional: lock the command down further in Discord
-Go to **Server Settings → Integrations → PortMaster Checker → /checkport**. There you can limit the command to the admin roles and to a single channel such as `#port-check`. This works on top of the role check in the bot's code.
+Go to **Server Settings → Integrations → PortMaster Checker → /checkport** (and **Check port**). There you can limit each command to the admin roles and to a single channel such as `#port-check`. This works on top of the role check in the bot's code.
 
 ## 12. Updating
 **Rules, prompt or bot code:**
@@ -163,7 +164,10 @@ systemctl --user restart pmcheck-bot
 | `/checkport` not in the command list | The commands sync to the guild at startup. Check `GUILD_ID`, restart, then reload Discord with Ctrl+R. |
 | `KeyError: 'DISCORD_TOKEN'` | The env file wasn't passed; check the path in the service file. |
 | `Improper token has been passed` | The token was reset or mistyped; reset it again in step 2. |
-| `download failed: HTTP 404/403` | The Discord attachment link expired (they're signed for about 24 h); copy a fresh link. |
+| `download failed: HTTP 404/403` | The Discord attachment link expired (they're signed for about 24 h); copy a fresh link, or use **Apps → Check port** on the message. |
+| `download failed: HTTP 404 (share the Drive file ...)` | The Google Drive file is private or deleted. In Drive, choose **Share → General access → Anyone with the link**. Folder links don't work; link the zip itself. |
+| `That message has N zips` | The bot checks one port zip per message. Post the zip on its own, then check that message. |
+| **Check port** missing from the message's **Apps** menu | Same as `/checkport` missing: the commands sync at startup; restart, then reload Discord. |
 | `check timed out` / "AI review skipped (time limit)" | Download plus checks have to finish inside Discord's 15 minutes (`CHECK_DEADLINE`, max 840 s). The journal shows "downloaded in Ns" and "done in Ns" per port. |
 | `AI review skipped: no GEMINI_API_KEY` | The key is missing from the env file. |
 | `AI review unavailable (HTTP 503 ...)` | Google's free Flash model is overloaded. The bot retries twice (5 s, 20 s), then falls back to `gemini-flash-lite-latest` (`PMCHECK_GEMINI_FALLBACK`, empty disables it). If all fail, run the check again later; the rules report is complete either way. |
