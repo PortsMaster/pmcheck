@@ -85,6 +85,10 @@ JSON_GENERATOR = "https://portmaster.games/tools/json-generator/"
 COVER_GENERATOR = "https://portmaster.games/tools/cover-generator/"
 LOOSE_FILE_LIMIT = 100
 PART_RE_SPLIT = re.compile(r"\.part\.\d+$")
+# game.tar.gz.00 / game.zip.001 / game.7z.002: parts cut with split and joined in the script
+HAND_SPLIT_RE = re.compile(r"\.(tar\.gz|tgz|tar\.xz|tar|zip|7z|gz|xz)\.(\d{2,3})$", re.I)
+# a <releasedate> this close to today is usually the day the port was made
+RELEASEDATE_RECENT_DAYS = 45
 GIT_FILE_LIMIT = 100 * 1024 * 1024
 
 # A single file over GitHub's 100 MB limit: cut into numbered parts (the .part.NNN naming the merged runtimes use), join once on first launch

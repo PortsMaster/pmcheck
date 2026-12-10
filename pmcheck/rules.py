@@ -1,4 +1,5 @@
 """All checks. Each check takes a Port and yields Findings. Nothing here executes port code."""
+import datetime
 import difflib
 import hashlib
 import json
@@ -292,6 +293,14 @@ def port_json(port):
     if extra:
         yield Finding("port.json.installed-state", INFO, f"port.json has top-level `{'`, `'.join(extra)}`. PortMaster writes those when it installs a port on a handheld, so this file was copied back "
                       "from a device. None of the 150 merged port.json files sampled has them.", file=f, fix=f"Generate a fresh port.json with {data.JSON_GENERATOR} instead of reusing the one from the handheld.")
+    gen = []
+    if "items_opt" in pj and pj.get("items_opt") != []:
+        gen.append(f"items_opt is {json.dumps(pj.get('items_opt'))} (generator: [])")
+    if attr.get("image") is not None:
+        gen.append("image is filled in (generator: null; PortMaster-New's build_release.py writes it from screenshot/cover files and replaces whatever is here)")
+    if gen:
+        yield Finding("port.json.generator", INFO, "port.json differs from what the JSON generator writes: " + "; ".join(gen) + ". "
+                      "This shape comes from a built ports.json or an installed port.", file=f, fix=f"Make it with {data.JSON_GENERATOR}.")
     for k in attr:
         if k not in data.PORT_JSON_ATTRS:
             yield Finding("port.json.unknown-attr", WARN, f"Unknown attr {k!r}.", file=f)
@@ -453,6 +462,15 @@ def gameinfo(port):
         yield Finding("gameinfo.path", ERROR, f"<path> {get('path')!r} does not match the script ({', '.join(sorted(scripts))}).", file=f)
     if get("releasedate") and not re.fullmatch(r"\d{8}T\d{6}", get("releasedate")):
         yield Finding("gameinfo.releasedate", WARN, f"<releasedate> {get('releasedate')!r}: use YYYYMMDDT000000.", file=f)
+    elif get("releasedate"):
+        try:
+            rd = datetime.date(int(get("releasedate")[:4]), int(get("releasedate")[4:6]), int(get("releasedate")[6:8]))
+        except ValueError:
+            rd = None
+        if rd and (rd - datetime.date.today()).days > -data.RELEASEDATE_RECENT_DAYS:
+            yield Finding("gameinfo.releasedate", INFO, f"<releasedate> {get('releasedate')} is {'in the future' if rd > datetime.date.today() else 'within the last few weeks'}. "
+                          "It is the game's own first release date, not the day the port was made.", file=f,
+                          fix="Use the date the game first came out (Wikipedia, the store page or the project's first release).")
     if port.gamedir is not None:
         gd = port.gamedir.name
         want = f"./{gd}/screenshot.png"
@@ -916,15 +934,60 @@ def debug_symbols(port):
 
 
 # ---------------------------------------------------------------- archives
+class _Joined:
+    """Read several files as one stream (archive.NN parts made with split)."""
+    def __init__(self, paths):
+        self.paths, self.fh = list(paths), None
+
+    def read(self, n=-1):
+        out = b""
+        while n < 0 or len(out) < n:
+            if self.fh is None:
+                if not self.paths:
+                    break
+                self.fh = open(self.paths.pop(0), "rb")
+            chunk = self.fh.read(-1 if n < 0 else n - len(out))
+            if not chunk:
+                self.fh.close()
+                self.fh = None
+            out += chunk
+        return out
+
+    def close(self):
+        if self.fh:
+            self.fh.close()
+
+
+def _split_parts(port):
+    """{archive stem: [parts]} for archives cut into numbered pieces by hand (game.tar.gz.00, .01 ...), not PortMaster-New's .part.NNN."""
+    groups = {}
+    for p in port.files():
+        m = data.HAND_SPLIT_RE.search(p.name)
+        if m and not data.PART_RE_SPLIT.search(p.name):
+            groups.setdefault(p.parent / p.name[:m.start(2) - 1], []).append(p)
+    return {k: sorted(v) for k, v in groups.items() if len(v) > 1}
+
+
 @check
 def archives(port):
-    for p in port.logical_files():
+    split = _split_parts(port)
+    for stem, parts in split.items():
+        rel = port.rel(parts[0])
+        yield Finding("files.hand-split", WARN, f"{port.rel(stem)} is cut into {len(parts)} numbered parts ({', '.join(x.name for x in parts)}). "
+                      "PortMaster-New already does this for any file over 90 MB: tools/build_data.py commits it as <file>.part.001, .002 ... and the release "
+                      "build joins them, so the player's zip and the script get one ordinary archive.", file=rel,
+                      fix=f"Put the whole {stem.name} in the port folder, run python3 tools/build_data.py in PortMaster-New, commit the .part files and .gitignore, "
+                          "and extract the single archive in the script.")
+    sources = [(p, [p]) for p in port.logical_files() if not any(p in v for v in split.values())]
+    sources += [(stem, parts) for stem, parts in split.items()]
+    for p, parts in sources:
         if not re.search(r"\.(tar\.gz|tgz|tar\.xz|tar)$", p.name) or data.PART_RE_SPLIT.search(p.name):
             continue
-        rel = port.rel(p)
+        rel = port.rel(parts[0]) if len(parts) > 1 else port.rel(p)
         bad_owner = jdk = False
+        stream = _Joined(parts)
         try:
-            with tarfile.open(p, "r|*") as tf:
+            with tarfile.open(fileobj=stream, mode="r|*") as tf:
                 for n, m in enumerate(tf):
                     if (m.uid or m.gid) and not bad_owner:
                         bad_owner = (m.name, m.uid, m.gid)
@@ -935,6 +998,8 @@ def archives(port):
         except (tarfile.TarError, OSError, EOFError) as e:
             yield Finding("archive.read", WARN, f"{rel}: could not read archive ({e}).", file=rel)
             continue
+        finally:
+            stream.close()
         if bad_owner:
             yield Finding("archive.owner", ERROR, f"{rel}: entries keep real ownership ({bad_owner[0]} uid {bad_owner[1]}, gid {bad_owner[2]}); "
                           "extraction fails on CFWs that run unprivileged.", file=rel,
@@ -2235,8 +2300,12 @@ def _script(port, s):
     tars = [n for n, l in grep(r"\btar\b.*\bx[a-z]*f\b|\btar\s+-x") if "--no-same-owner" not in l]
     if tars:
         more = f" (also lines {', '.join(map(str, tars[1:]))})" if len(tars) > 1 else ""
-        yield Finding("sh.tar-owner", WARN, f"Extract with tar --no-same-owner{more}.", file=f, line=tars[0],
-                      fix='gunzip -c "$ARCHIVE_FILE" | tar --no-same-owner -xf -')
+        yield Finding("sh.tar-owner", WARN, f"Extract with tar --no-same-owner{more}. Without it, tar gives every file the owner stored in the archive; "
+                      "on CFWs that run ports as a normal user that fails (\"Cannot change ownership ... Operation not permitted\") and BusyBox tar "
+                      "stops, so the game data never arrives (Knulli). With it, files belong to whoever runs the script, whatever the archive holds.",
+                      file=f, line=tars[0],
+                      fix='gunzip -c "$ARCHIVE_FILE" | tar --no-same-owner -xf -  '
+                          '(or ship a .zip/.7z and use PortMaster\'s own "$controlfolder/7zzs.$DEVICE_ARCH" x -y -o"$GAMEDIR" "$ARCHIVE_FILE", which never sets owners)')
     hits = grep(r"(^|\s|export\s+)HOME=|(^|\s|export\s+)XDG_CONFIG_HOME=")
     # an "else" fallback after testing for bind_directories only runs on PortMaster before 2024-08 (funcs.txt without it)
     def _fallback(n):
@@ -2491,6 +2560,8 @@ def ini_files(port):
             if st.startswith("["):
                 section = st.strip("[]").strip().lower()
                 continue
+            if section.startswith("controls") and re.match(r"(overlay|exclusive)\s*=", st, re.I):
+                continue   # state directives map nothing (overlay = clear only drops parent mappings)
             (entries if section.startswith("controls") else settings).append(st)
         if not entries:
             what = "no settings or mappings" if not settings else "only [config] settings and no button mapped (deadzones only act on a mapped stick)"

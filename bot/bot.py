@@ -156,7 +156,7 @@ async def free(inter):
 
 
 @tree.command(name="checkport", description="Check a PortMaster port zip against the packaging guidelines", guild=GUILD)
-@app_commands.describe(url="Port .zip link (Discord attachment, GitHub or Google Drive) or a PortMaster-New / PortMaster-MV-New pull request link")
+@app_commands.describe(url="Port .zip link (Discord, GitHub, Google Drive) or a PortMaster-New / MV-New pull request link")
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.guild_only()
 async def checkport(inter: discord.Interaction, url: str):
