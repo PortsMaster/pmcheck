@@ -269,6 +269,57 @@ class Planted(unittest.TestCase):
             (p / "patchscript").write_text("#!/bin/bash\n# First-run setup (made with `pmunity port new`)\n" + "echo x\n" * 300)
             self.assertNotIn("patcher.length", rules_of(t))
 
+    def test_patcher_through_a_variable_and_gamedir_prefix(self):
+        # patcher="$controlfolder/utils/patcher.txt"; source "$patcher" is PortMaster's patcher; GAMEDIR="$GAMEDIR" cmd sets nothing
+        extra = ('cd "$GAMEDIR"\npatcher="$controlfolder/utils/patcher.txt"; [ -f "$patcher" ] || patcher="$controlfolder/patcher.txt"\n'
+                 'if [ -f "$patcher" ]; then\n  export PATCHER_FILE="$GAMEDIR/tools/patchscript"\n  source "$patcher"\n'
+                 'else\n  GAMEDIR="$GAMEDIR" "$GAMEDIR/tools/patchscript"\nfi\n')
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', extra, 1))
+            p = Path(t) / "testgame" / "tools"
+            p.mkdir()
+            (p / "patchscript").write_text("#!/bin/bash\necho x\n")
+            port = load(t)
+            try:
+                fs = list(run_all(port))
+            finally:
+                port.cleanup()
+            found = {f.rule for f in fs}
+            self.assertNotIn("sh.own-patcher", found)
+            self.assertNotIn("sh.gamedir-search", found)
+        # the explanations template-diff gives these blocks (it lists them only past its size threshold)
+        from types import SimpleNamespace
+        from pmcheck import explain
+        ctx = SimpleNamespace(text=extra)
+        self.assertIn("names a file PortMaster doesn't have", explain._patcher_guard(ctx, (2, 2), 'patcher="$controlfolder/utils/patcher.txt"; [ -f "$patcher" ] || patcher="$controlfolder/patcher.txt"')[1])
+        self.assertIn("names a file PortMaster doesn't have", explain._patcher_guard(ctx, (5, 5), '  source "$patcher"')[1])
+        self.assertIn("without PortMaster's patcher", explain._patcher_guard(ctx, (7, 7), '  GAMEDIR="$GAMEDIR" "$GAMEDIR/tools/patchscript"')[1])
+        self.assertIsNone(explain._patcher_guard(ctx, (4, 4), '  export PATCHER_FILE="$GAMEDIR/tools/patchscript"'))
+        ctx = SimpleNamespace(text='./game &\npid=$!\nwait $pid\n')
+        self.assertEqual(explain._bg_wait(ctx, (2, 2), "pid=$!")[0], "shorter")
+        ctx = SimpleNamespace(text='./game &\npid=$!\ntrap "kill $pid" TERM\nwait $pid\n')
+        self.assertIsNone(explain._bg_wait(ctx, (2, 2), "pid=$!"))
+
+    def test_runtime_shipped_in_the_port_and_unknown_runtime(self):
+        os.environ["PMCHECK_OFFLINE"] = "1"
+        extra = ('cd "$GAMEDIR"\nNET="$GAMEDIR/bin/dotnet"; NET_FILE="$controlfolder/libs/dotnet-10.0.15.squashfs"\n'
+                 '[ -f "$NET_FILE" ] || NET_FILE="$GAMEDIR/libs/dotnet-10.0.15.aarch64.squashfs"\n'
+                 '$ESUDO mkdir -p "$NET"\n$ESUDO umount "$NET" 2>/dev/null\n$ESUDO mount "$NET_FILE" "$NET"\n"$NET/dotnet" game.dll\n$ESUDO umount "$NET"\n')
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', extra, 1))
+            (Path(t) / "testgame" / "libs").mkdir()
+            (Path(t) / "testgame" / "libs" / "dotnet-10.0.15.aarch64.squashfs").write_bytes(b"hsqs" + b"\0" * 100)
+            port = load(t)
+            try:
+                fs = list(run_all(port))
+            finally:
+                port.cleanup()
+            bundled = [f for f in fs if f.rule == "runtime.bundled"]
+            self.assertTrue(bundled and "not one of PortMaster's runtimes yet" in bundled[0].message)
+            rt = [f.message for f in fs if f.rule == "port.json.runtime"]
+            self.assertFalse(any("aarch64" in m for m in rt))      # the port's own copy is not a runtime to list
+            self.assertNotIn("sh.nonstandard", [f.rule for f in fs])   # mounting the runtime on a folder of its own
+
     def test_ordinary_launcher_lines_are_not_template_diff(self):
         extra = ('cd "$GAMEDIR"\nBINARY=dhewm3\nGAME=""\n$ESUDO chmod +x "$GAMEDIR/launcher" "$GAMEDIR/$BINARY"\n'
                  'if [[ -z "$GAME" ]]; then\n  GAME=$(./launcher "$GAMEDIR")\n  pm_gptokeyb_finish\nfi\n'

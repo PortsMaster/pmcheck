@@ -352,6 +352,8 @@ MUTATIONS = [
      "readme.inst-steps", "INFO"),
     ("patchscript writes a CFW file", both(insert('export PATCHER_FILE="$GAMEDIR/tools/patchscript"\nsource "$controlfolder/utils/patcher.txt"\n'),
         write("testgame/tools/patchscript", '#!/bin/bash\necho $$ > /run/muos/idle_game_inhibit\n')), "patcher.system-write", "INFO"),
+    ("patchscript writes a CFW file named in a variable", both(insert('export PATCHER_FILE="$GAMEDIR/tools/patchscript"\nsource "$controlfolder/utils/patcher.txt"\n'),
+        write("testgame/tools/patchscript", '#!/bin/bash\nIDLE=/run/muos/idle_game_inhibit\necho $$ > "$IDLE"\n')), "patcher.system-write", "INFO"),
 ]
 
 # (name, change): valid ways of writing a port; must add no ERROR or WARN

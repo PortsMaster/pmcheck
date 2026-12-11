@@ -422,6 +422,20 @@ def port_json(port):
                 used.add(key)
     listed = {r[:-9] if r.endswith(".squashfs") else r for r in runtimes}
     missing = sorted(used - listed)
+    # a .squashfs the port ships itself is no catalog runtime (runtime.bundled covers it); a name the catalog doesn't know can't be listed
+    shipped = {p.name[:-9] for p in port.logical_files() if p.name.endswith(".squashfs")}
+    missing = [m for m in missing if m not in shipped]
+    unknown = [m for m in missing if m + ".squashfs" not in data.RUNTIMES["keys"] and m + ".squashfs" not in data.RUNTIMES["files"]
+               and data.runtime_in_live_catalog(m + ".squashfs") is False]
+    missing = [m for m in missing if m not in unknown]
+    for m in unknown:
+        near = sorted((k for k in data.RUNTIMES["keys"] if k.split("-")[0].split("_")[0] == m.split("-")[0].split("_")[0]), key=lambda k: [int(x) if x.isdigit() else 0 for x in re.findall(r"\d+|\D+", k)])
+        yield Finding("port.json.runtime", WARN,
+                      f"The script mounts `{m}.squashfs`, which is not one of PortMaster's runtimes (catalog checked {data.RUNTIMES['updated']} and live)"
+                      + (f"; the published ones of that kind are {', '.join('`' + k[:-9] + '`' for k in near)}" if near else "") + ". "
+                      "harbourmaster can't download it, so only players who got the file some other way have it. A new runtime goes into PortMaster in its own pull request, "
+                      "is reviewed and merged first, and the port then lists it in `runtime`.",
+                      file=f, fix=(f"Use `{near[-1][:-9]}` if the game runs on it, or open" if near else "Open") + " a pull request for the runtime first, then list it in port.json `runtime`.")
     if missing:
         # keep the entries as written, add the missing ones in the same spelling (with or without .squashfs)
         suffix = ".squashfs" if not runtimes or any(r.endswith(".squashfs") for r in runtimes) else ""
@@ -887,6 +901,16 @@ def binaries(port):
         rel = port.rel(p)
         if p.name == "java" and p.parent.name == "bin" and is_elf(p):
             yield Finding("runtime.bundled", WARN, f"{rel}: bundled Java. PortMaster provides JDK/JRE runtimes (squashfs).", file=rel)
+        elif p.name.endswith(".squashfs") and re.match(r"(dotnet|mono|zulu|jdk|jre|godot|frt|love|python|ags|rlvm|solarus|westonpack|weston_pkg|gmloader|box64|mkxp|renpy|pmjs)", p.name, re.I):
+            key = re.sub(r"\.(aarch64|armhf|x86_64)(?=\.squashfs$)", "", p.name)
+            known = key in data.RUNTIMES["keys"] or data.runtime_in_live_catalog(key)
+            size = p.stat().st_size // (1024 * 1024)
+            yield Finding("runtime.bundled", WARN, f"{rel}: the port ships a runtime squashfs ({size} MB) inside its own folder. "
+                          + (f"PortMaster publishes `{key[:-9]}`: list it in port.json `runtime` and mount `$controlfolder/libs/{key}`, as the templates do."
+                             if known else
+                             f"`{key[:-9]}` is not one of PortMaster's runtimes yet. Runtimes are shared by every port that needs them and downloaded once, "
+                             "so a new one goes into PortMaster in its own pull request, is reviewed and merged first; the port then lists it in `runtime` and drops its copy."),
+                          file=rel, fix=("Delete the copy and list the runtime in port.json." if known else "Open the runtime's pull request first, then list it in port.json `runtime` and delete the copy."))
         elif re.match(r"^libmonosgen-2\.0\.so|^libcoreclr\.so", p.name):
             rts = (json_load(port).get("attr") or {}).get("runtime") if isinstance(json_load(port), dict) else None
             godot = [r for r in (rts if isinstance(rts, list) else [rts or ""]) if str(r).startswith("godot_") and "mono" not in str(r)]
@@ -1618,7 +1642,9 @@ def script_hygiene(port):
                                   "Nothing that starts a port reads that code, and the template ends with `pm_finish`.",
                                   file=f, line=n, fix=f"Delete `{l.strip()}` and `{ex[1].strip()}`.")
                     break
-            gd = [(n, l) for n, l in code if re.search(r"(?:^|&&\s*|;\s*|\bthen\s+)(?:export\s+)?GAMEDIR=", l.strip())]
+            # GAMEDIR="$GAMEDIR" cmd ... only passes the value to one command
+            gd = [(n, l) for n, l in code if re.search(r"(?:^|&&\s*|;\s*|\bthen\s+)(?:export\s+)?GAMEDIR=", l.strip())
+                  and not re.search(r"(?:^|&&\s*|;\s*|\bthen\s+)GAMEDIR=(?:\"[^\"]*\"|'[^']*'|\S+)\s+[^\s;&|#]", l.strip())]
             if len(gd) > 1:
                 yield Finding("sh.gamedir-search", WARN, f"The script looks for its own game folder: `GAMEDIR` is set a second time, e.g. from a search loop (line {gd[-1][0]}). "
                               f"Merged scripts set it once, `GAMEDIR=\"/$directory/ports/<name>\"`, because `control.txt` already says where the ports folder is. "
@@ -1684,7 +1710,11 @@ def script_hygiene(port):
                               fix="Let the runtime read settings.txt (and write the defaults), and keep only what the script has to set before the game starts.")
             pf = next(((n, l) for n, l in code if re.match(r"(?:export\s+)?PATCHER_FILE=", l.strip())), None)
             parts = _script_parts(port, path, code) if path in port.scripts else [(f, code)]
-            sources_patcher = any(re.search(r"(?:^|[;&|]|\bthen\b|\belse\b)\s*(?:source|\.)\s+[\"']?\$\{?controlfolder\}?/utils/patcher\.txt", l)
+            # the path directly, or a variable holding it (patcher="$controlfolder/utils/patcher.txt"; source "$patcher")
+            pvars = {m.group(1) for _, c in parts for _, l in c
+                     for m in [re.search(r"(?:^|[;&|]\s*)(\w+)=[\"']?\$\{?controlfolder\}?/utils/patcher\.txt", l)] if m}
+            target = r"(?:\$\{?controlfolder\}?/utils/patcher\.txt" + "".join(r"|\$\{?" + v + r"\}?[\"']?(?:\s|$)" for v in pvars) + ")"
+            sources_patcher = any(re.search(r"(?:^|[;&|]|\bthen\b|\belse\b)\s*(?:source|\.)\s+[\"']?" + target, l)
                                   for _, c in parts for _, l in c)
             if pf and not sources_patcher:
                 own = next((re.match(r"[\"']?\$\{?GAMEDIR\}?/([\w.-]+)", l.strip()).group(1) for _, l in code
@@ -1769,7 +1799,10 @@ def script_hygiene(port):
             if hp:
                 yield Finding("patcher.hardcoded-path", INFO, f"The patchscript names a device path (`{hp[1][:70]}`, line {hp[0]}). The ports folder is `/roms`, `/storage` or `/mnt/...` depending on the CFW, "
                               "so the path is wrong on the others. 1 of 135 merged patchscripts does this.", file=f, line=hp[0], fix='Use `$GAMEDIR`, `$directory` or `$controlfolder`.')
-            sw = [(n, l) for n, l in L if re.search(r"(?:>>?|\btouch\s+|\brm\s+(?:-\w+\s+)*)\s*[\"']?/(?:run|etc|sys|var|usr|opt|boot)/[\w./-]+", l)]
+            # the path itself, or a variable holding it (IDLE_INHIBIT=/run/muos/idle_game_inhibit; echo $$ > "$IDLE_INHIBIT")
+            sysv = sorted({m.group(1) for _, l in L for m in [re.match(r"(?:export\s+)?(\w+)=[\"']?/(?:run|etc|sys|var|usr|opt|boot)/[\w./-]+", l.strip())] if m})
+            dest = r"(?:/(?:run|etc|sys|var|usr|opt|boot)/[\w./-]+" + "".join(r"|\$\{?" + v + r"\b" for v in sysv) + ")"
+            sw = [(n, l) for n, l in L if re.search(r"(?:>>?|\btouch\s+|\brm\s+(?:-\w+\s+)*)\s*[\"']?" + dest, l)]
             if sw:
                 trap = any(re.match(r"\s*trap\b.*\bEXIT\b", l) for _, l in L)
                 yield Finding("patcher.system-write", INFO, f"The patchscript writes outside the port folder (`{sw[0][1].strip()[:70]}`, line {sw[0][0]})"
@@ -2375,7 +2408,14 @@ def _script(port, s):
         yield Finding("sh.ld_preload", ERROR, "export LD_PRELOAD leaks into gptokeyb; set it as a prefix on the game command only.", file=f, line=n)
     # How much of the script is neither template nor game-specific: unusual logic reviewers will ask about
     common = data.SCRIPT_LINES["lines"]
-    rare = [(n, raw) for n, k, raw in scriptnorm.lines("\n".join(lines)) if scriptnorm.counted(k, raw, common)]
+    # a runtime squashfs mounted on a folder the script names (NET_FILE=".../dotnet.squashfs"; mount "$NET_FILE" "$NET"; umount "$NET"),
+    # as the templates do it with $dotnet_dir: not a reach into the system
+    sqvars = {m.group(1) for _, l in code for m in re.finditer(r"(?:^|[;&|]\s*)(?:export\s+)?(\w+)=(\"[^\"]*\"|'[^']*'|[^\s;&|]*)", l.strip())
+              if ".squashfs" in m.group(2)}
+    sqsrc = r"(?:[^\s\"]*\.squashfs" + "".join(r"|\$\{?" + v + r"\}?" for v in sorted(sqvars)) + ")"
+    rt_dirs = {m.group(1) for _, l in code for m in [re.search(r"\bmount\s+(?:-\S+\s+)*[\"']?" + sqsrc + r"[\"']?\s+[\"']?\$\{?(\w+)\}?[\"']?", l)] if m}
+    rt_mount = re.compile(r"\b(?:umount|mount\s+(?:-\S+\s+)*[\"']?" + sqsrc + r"[\"']?)\s+[\"']?\$\{?(?:" + "|".join(sorted(rt_dirs)) + r")\}?[\"']?(?:\s|$)") if rt_dirs else None
+    rare = [(n, raw) for n, k, raw in scriptnorm.lines("\n".join(lines)) if scriptnorm.counted(k, raw, common) and not (rt_mount and rt_mount.search(raw))]
     pc = data.SCRIPT_LINES["percentiles"]
     if len(rare) > pc["95"]:
         blocks = []

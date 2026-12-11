@@ -376,6 +376,23 @@ def _answers(ctx, n, block):
 def _patcher_guard(ctx, n, block):
     if re.search(r"\[\[?\s+-f\s+\"?\$\{?controlfolder\}?/utils/patcher\.txt", block):
         return "drop", "PortMaster always ships utils/patcher.txt; the Patcher template sources it without a test"
+    # patcher="$controlfolder/utils/patcher.txt"; [ -f "$patcher" ] || patcher="$controlfolder/patcher.txt"; if [ -f "$patcher" ] ... else <run the patchscript>
+    fb = re.search(r"(\w+)=[\"']?\$\{?controlfolder\}?/utils/patcher\.txt\b.*\n?.*\b\1=[\"']?\$\{?controlfolder\}?/patcher\.txt", ctx.text)
+    if re.search(r"\$\{?controlfolder\}?/patcher\.txt", block) or (fb and re.search(r"(?:source|\.)\s+[\"']?\$\{?" + fb.group(1) + r"\b", block)):
+        return "drop", ("the fallback to `$controlfolder/patcher.txt` names a file PortMaster doesn't have, and the `else` branch runs the setup without "
+                        "PortMaster's progress screen; the Patcher template sources `utils/patcher.txt` with no test and no fallback")
+    # the same patchscript started directly, beside the patcher (the else branch of the fallback above)
+    pf = re.search(r"PATCHER_FILE=[\"']?([^\"'\s;]+)", ctx.text)
+    if pf and "/" in pf.group(1) and re.search(r"(?:^|\s)[\"']?" + re.escape(pf.group(1)) + r"[\"']?(?:\s|$)", block) and not re.search(r"\b(export|chmod)\b|PATCHER_FILE=", block):
+        return "drop", "runs the setup without PortMaster's patcher, so the player sees no progress and no failure message; PortMaster always has `utils/patcher.txt`"
+    return None
+
+
+def _bg_wait(ctx, n, block):
+    """game & pid=$!; wait $pid with no trap using $pid: the same as starting the game in the foreground."""
+    m = re.fullmatch(r"\s*(\w+)=\$!\s*", block)
+    if m and re.search(r"^\s*wait\s+\"?\$\{?" + m.group(1) + r"\b", ctx.text, re.M) and not re.search(r"\btrap\b[^\n]*\$\{?" + m.group(1) + r"\b", ctx.text):
+        return "shorter", "starting the game with `&` and waiting for it at once is the same as starting it in the foreground, as the template does (no `trap` uses the process id)"
     return None
 
 
@@ -431,8 +448,32 @@ def _recheck_setup(ctx, n, block):
     return None
 
 
+def _kill_gptokeyb(ctx, n, block):
+    if re.search(r"\b(kill|pkill|killall)\b[^#\n]*gptokeyb", block):
+        return "drop", "PortMaster's patcher and `pm_finish` stop gptokeyb themselves (`pm_gptokeyb_finish`)"
+    return None
+
+
+def _patcher_env(ctx, n, block):
+    """export GAMEDIR DEVICE_ARCH ... (names only) before the patcher: the patchscript runs as a child and reads them."""
+    m = re.fullmatch(r"\s*export((?:\s+[A-Za-z_]\w*)+)\s*", block)
+    if not m or not ctx.patcher:
+        return None
+    names = m.group(1).split()
+    if all(re.search(r"\$\{?" + v + r"\b", ctx.patcher[1]) for v in names):
+        return NEEDED
+    return None
+
+
+def _runtime_copy(ctx, n, block):
+    """[ -f "$controlfolder/libs/x.squashfs" ] || X="$GAMEDIR/.../x.squashfs": a runtime copy shipped in the port (runtime.bundled)."""
+    if re.search(r"\w+=[\"']?\$\{?GAMEDIR\}?/[^\s\"']*\.squashfs", block):
+        return "drop", "falls back to a copy of the runtime shipped in the port; PortMaster provides runtimes from `$controlfolder/libs` (see `runtime.bundled`)"
+    return None
+
+
 EXPLAINERS = [_dead, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
-              _env_guard, _controller_default, _answers, _patcher_guard, _setup_cleanup, _migration, _knob]
+              _env_guard, _controller_default, _answers, _patcher_guard, _kill_gptokeyb, _patcher_env, _bg_wait, _runtime_copy, _setup_cleanup, _migration, _knob]
 
 
 def explain(ctx, first, last):
