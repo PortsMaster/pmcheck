@@ -29,6 +29,8 @@ class Context:
         self.patcher = self._patcher()          # (rel path, text) of PATCHER_FILE, or None
         self.dead = self._dead_ranges()         # [(first, last, path)]
         self.dead_names = self._dead_names()    # {name: path} of variables and functions only the dead blocks use
+        self.settings = self._settings()        # {variable: file} read from a file the port's setup writes
+        self.armhf_vars = self._armhf_vars()    # variables holding the 32-bit loader's glibc version
 
     # ---------------------------------------------------------------- port knowledge
     def _other_text(self):
@@ -138,6 +140,46 @@ class Context:
                     changed = True
         return names
 
+    def _settings(self):
+        out = {}
+        for line in self.raw:
+            m = re.search(r"^\s*(\w+)=\$\((?:cat|head\s+-n\s*1)\s+\"?\$\{?GAMEDIR\}?/([\w.-]+)\"?", line)
+            if m and any(re.search(r"(?<![\w-])" + re.escape(m.group(2)) + r"(?![\w-])", t) or re.search(r"(?<![\w-])" + re.escape(m.group(2).rsplit(".", 1)[0].upper()) + r"\b", t)
+                         for _, t in self.others):
+                out[m.group(1)] = m.group(2)
+        return out
+
+    def _armhf_vars(self):
+        text = "\n".join(self.raw)
+        m = re.search(r"read\s+(?:-\w+\s+)*((?:\w+\s+)+)<\s*<\([^)]*ld-linux-armhf", text)
+        return set(m.group(1).split()) if m else set()
+
+    def enclosing_case(self, n):
+        """The variable of the case statement line n sits in, or None."""
+        depth = 0
+        for i in range(n - 2, -1, -1):
+            s = self.raw[i].strip()
+            if re.match(r"esac\b", s):
+                depth += 1
+            m = re.match(r"case\s+\"?\$\{?(\w+)", s)
+            if m and re.search(r"\besac\b", s):
+                continue   # a one-line case holds nothing below it
+            if m:
+                if depth == 0:
+                    return m.group(1)
+                depth -= 1
+        return None
+
+    def statement(self, n):
+        """Line n with the lines its condition continues from (a trailing ||, && or backslash)."""
+        i = n - 1
+        while i > 0 and re.search(r"(\|\||&&|\\)\s*$", self.raw[i - 1]):
+            i -= 1
+        j = n - 1
+        while j < len(self.raw) - 1 and re.search(r"(\|\||&&|\\)\s*$", self.raw[j]):
+            j += 1
+        return "\n".join(self.raw[i:j + 1])
+
     def dead_path(self, n):
         return next((p for a, b, p in self.dead if a <= n <= b), None)
 
@@ -197,6 +239,7 @@ GROUPS = {
     "shorter": "Shorter form",
     "fix": "Needs a fix",
     "ask": "Needs the crew's OK",
+    "ok": "Fine as it is (the port's own settings)",
     None: "Not in the template (fine with a one-line comment saying which device needs it)",
 }
 
@@ -336,7 +379,59 @@ def _patcher_guard(ctx, n, block):
     return None
 
 
-EXPLAINERS = [_dead, _needed_export, _patcher_questions, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
+def _needed_patcher_vars(ctx, n, block):
+    """export PATCHER_FILE/GAME/TIME/QUESTIONS: the Patcher template's own variables."""
+    if re.fullmatch(r"\s*export(\s+PATCHER_\w+=(\"[^\"]*\"|'[^']*'|\S+))+\s*", block):
+        return NEEDED
+    return None
+
+
+def _self_export(ctx, n, block):
+    m = re.fullmatch(r"\s*export\s+(\w+)=\"?\$\{?(\w+)(?::-)?\}?\"?\s*", block)
+    if m and m.group(1) == m.group(2):
+        return "drop", f"exports `{m.group(1)}` with the value it already has; nothing changes"
+    return None
+
+
+def _armhf_check(ctx, n, block):
+    names = ctx.armhf_vars
+    st = ctx.statement(n[0])
+    if re.search(r"ld-linux-armhf\.so\.3\s+--version|1s/\.\*version", st) or (names and any(re.search(r"\b" + v + r"\b", st) for v in names)):
+        return "shorter", ("the Unity template does this 32-bit check in two lines: "
+                           "`read -r major minor < <(/lib/ld-linux-armhf.so.3 --version ...)` and `[ $((major * 1000 + minor)) -ge 2035 ]`")
+    return None
+
+
+def _setting(ctx, n, block):
+    var = next((v for v in ctx.settings if re.search(r"\$\{?" + v + r"\b|^\s*" + v + r"=", block, re.M)), None) or \
+        (ctx.enclosing_case(n[0]) if ctx.enclosing_case(n[0]) in ctx.settings else None)
+    if var:
+        return "ok", f"uses the `{ctx.settings[var]}` setting the setup saved"
+    return None
+
+
+def _unset_unset(ctx, n, block):
+    """unset X of a variable nothing in the port sets: it is never there when the port starts from the menu."""
+    m = re.fullmatch(r"\s*unset\s+([A-Z]\w*)\s*", block)
+    if not m:
+        return None
+    v = m.group(1)
+    if v in data.PM_ENV or v.startswith(data.PM_ENV_PREFIX) or v.startswith(("LD_", "HOME")):
+        return None
+    if any(re.search(r"(?:^|[\s;(&|])(?:export\s+)?" + v + r"=", line) for _, t in [("", ctx.text)] + ctx.helpers
+           for line in t.splitlines() if not line.strip().startswith("#")):
+        return None
+    return "drop", f"nothing in the port sets `{v}`, and a port started from the menu doesn't inherit it"
+
+
+def _recheck_setup(ctx, n, block):
+    st = ctx.statement(n[0])
+    if re.search(r"(\.ready|\.setup_done)\b", st) and len(re.findall(r"\[\s+!?\s*-[sfe]\s", st)) >= 3:
+        return "shorter", "the setup writes its done-marker only after it finished; testing the files it made again repeats the setup's own check"
+    return None
+
+
+EXPLAINERS = [_dead, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
               _env_guard, _controller_default, _answers, _patcher_guard, _setup_cleanup, _migration, _knob]
 
 

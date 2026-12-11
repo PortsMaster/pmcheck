@@ -217,10 +217,14 @@ class Planted(unittest.TestCase):
                  '[ -n "${TG_A+x}" ] || export TG_A=1\n[ -n "${TG_B+x}" ] || export TG_B=1\n'
                  'case "${TG_STICK:-}" in auto) export TG_STICK=1 ;; esac\n'
                  '[ -f "$GAMEDIR/Game.dll.config" ] && cp -f "$GAMEDIR/Game.dll.config" "$GAMEDIR/x.config"\n'
-                 ': "${TG_OUT:=alsa}"\n[ -n "${TG_OUT:-}" ] && export TG_OUT\n')
+                 ': "${TG_OUT:=alsa}"\n[ -n "${TG_OUT:-}" ] && export TG_OUT\n'
+                 'export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"\nunset TG_SIZE\n'
+                 'read -r am an < <(/lib/ld-linux-armhf.so.3 --version 2>/dev/null |\n  sed -n \'1s/.*version \\([0-9]*\\)\\.\\([0-9]*\\).*/\\1 \\2/p\')\n'
+                 'scale=$(cat "$GAMEDIR/scale.txt" 2>/dev/null)\ncase "$scale" in 0.5|0.75) ;; *) scale=0.75 ;; esac\n')
         with tempfile.TemporaryDirectory() as t:
             make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', extra, 1))
             (Path(t) / "testgame" / "gamedata").mkdir()
+            (Path(t) / "testgame" / "setup.txt").write_text("# scale.txt: render scale the setup saved\n")
             port = load(t)
             try:
                 f = next(x for x in run_all(port) if x.rule == "sh.template-diff")
@@ -237,6 +241,10 @@ class Planted(unittest.TestCase):
         game_file = [a for items in groups.values() for a, _, code, r in items if "Game.dll.config" in code]
         self.assertTrue(all(a not in [x[0] for x in groups["Never runs"]] for a in game_file), "a game file may be the player's: not 'never runs'")
         self.assertNotIn("TG_OUT", text, ': "${TG_OUT:=alsa}" sets it')
+        for want in ("exports `LD_LIBRARY_PATH` with the value it already has", "nothing in the port sets `TG_SIZE`",
+                     "the Unity template does this 32-bit check", "uses the `scale.txt` setting"):
+            self.assertIn(want, text)
+        self.assertIn("Fine as it is", groups)
 
     def test_listing_renders_and_survives_json(self):
         from pmcheck.findings import Finding

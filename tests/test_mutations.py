@@ -337,6 +337,15 @@ MUTATIONS = [
     ("APK host answering anti-cheat calls", lambda r: (gd(r) / "testgame.aarch64").write_bytes((FIX / "hello.aarch64").read_bytes()
                                                                                               + b"\0./base.apk\0JNI_OnLoad\0attachAntiCheatServices\0"),
      "files.anticheat", "WARN"),
+    # found on broforce (PR 2913)
+    ("patcher.txt only tested, never sourced", both(write("testgame/setup/patchscript", "#!/bin/bash\necho ok\n"),
+        insert('export PATCHER_FILE="$GAMEDIR/setup/patchscript"\nif [ -f "$controlfolder/utils/patcher.txt" ]; then\n  "$PATCHER_FILE"\nfi\n')),
+     "sh.own-patcher", "WARN"),
+    ("changed copy of PortMaster's patch screen", both(write("testgame/setup/patchscript", "#!/bin/bash\necho ok\n"),
+        write("testgame/setup/own-patcher", 'run_own() {\n  cp -R "$controlfolder/utils/patcher" "$GAMEDIR/.patcher"\n'
+              '  sed -i \'s/Cybion/Someone/g\' "$GAMEDIR/.patcher/main.lua"\n  $LOVE_RUN "$GAMEDIR/.patcher" -f "$PATCHER_FILE"\n}\n'),
+        insert('export PATCHER_FILE="$GAMEDIR/setup/patchscript"\nsource "$GAMEDIR/setup/own-patcher"\nrun_own\n')),
+     "sh.patcher-copy", "WARN"),
 ]
 
 # (name, change): valid ways of writing a port; must add no ERROR or WARN

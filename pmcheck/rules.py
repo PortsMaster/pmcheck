@@ -1683,9 +1683,26 @@ def script_hygiene(port):
                               "`settings.txt` directly, which also keeps the list of options in one place.", file=f, line=st[0][0],
                               fix="Let the runtime read settings.txt (and write the defaults), and keep only what the script has to set before the game starts.")
             pf = next(((n, l) for n, l in code if re.match(r"(?:export\s+)?PATCHER_FILE=", l.strip())), None)
-            if pf and not any(re.search(r"utils/patcher\.txt", l) for _, l in code):
+            parts = _script_parts(port, path, code) if path in port.scripts else [(f, code)]
+            sources_patcher = any(re.search(r"(?:^|[;&|]|\bthen\b|\belse\b)\s*(?:source|\.)\s+[\"']?\$\{?controlfolder\}?/utils/patcher\.txt", l)
+                                  for _, c in parts for _, l in c)
+            if pf and not sources_patcher:
                 own = next((re.match(r"[\"']?\$\{?GAMEDIR\}?/([\w.-]+)", l.strip()).group(1) for _, l in code
                             if re.search(r"-f\s+[\"']?\$\{?PATCHER_FILE", l) and re.match(r"[\"']?\$\{?GAMEDIR\}?/[\w.-]+", l.strip())), None)
+                # a sourced helper that starts PortMaster's patch screen (LÖVE) itself
+                own = own or next((where for where, c in parts[1:] for _, l in c if re.search(r"\$\{?LOVE_RUN\b|utils/patcher\b", l)), None)
+                # ... from a copy of PortMaster's patcher it changed
+                copied = next(((where, n) for where, c in parts for n, l in c
+                               if re.search(r"\bcp\b[^#]*(?:utils/patcher\b|\$\{?\w+\}?)", l) and re.search(r"utils/patcher\b", "\n".join(x for _, x in c))), None)
+                edits = [m for where, c in parts for _, l in c for m in re.finditer(r"\bsed\s+-i\s+['\"]s/([^/]+)/([^/]*)/", l)]
+                if copied and edits:
+                    changes = ", ".join('replaces "%s" with "%s"' % m.groups() for m in edits[:3])
+                    yield Finding("sh.patcher-copy", WARN, f"`{copied[0]}` copies PortMaster's patch screen (`$controlfolder/utils/patcher`) into the port and changes it "
+                                  f"({changes}), then runs that copy. "
+                                  "The patch screen is PortMaster's own interface, maintained with PortMaster; a changed copy shows something PortMaster didn't ship "
+                                  "and stops matching it after the next update.",
+                                  file=copied[0], line=copied[1],
+                                  fix='`source "$controlfolder/utils/patcher.txt"` and let PortMaster run its own patch screen unchanged; credit yourself in the README and port.json instead.')
                 yield Finding("sh.own-patcher", WARN, f"The script sets `PATCHER_FILE` but never sources PortMaster's patcher (`source \"$controlfolder/utils/patcher.txt\"`)"
                               + (f"; it starts its own program, `{own}`, instead" if own else "") + ". All 145 merged scripts that use a patchscript source `utils/patcher.txt`. "
                               "PortMaster's patcher shows the progress, asks the questions, reads the failure marker and is updated with PortMaster; "
