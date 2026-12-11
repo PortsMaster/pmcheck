@@ -332,6 +332,7 @@ MUTATIONS = [
     ("kill-switch .gptk that leaves the sticks out", lambda r: gptk(r, "".join(f"{b} = \\\"\n" for b in "a b x y l1 l2 r1 r2 start back up down left right".split())),
      "sh.gptokeyb-classic", "WARN"),
     ("ROMs with no source", lambda r: pj(r, inst="Put your ROM files (.nds) in testgame/roms."), "port.rom-source", "WARN"),
+    (".aab named as a source", lambda r: pj(r, inst="Copy the game's .aab to testgame/gamedata."), "port.apk-source", "WARN"),
     (".xapk named as a source", lambda r: pj(r, inst="Copy the game's APK or .xapk to testgame/gamedata."), "port.apk-source", "WARN"),
     ("APK host answering anti-cheat calls", lambda r: (gd(r) / "testgame.aarch64").write_bytes((FIX / "hello.aarch64").read_bytes()
                                                                                               + b"\0./base.apk\0JNI_OnLoad\0attachAntiCheatServices\0"),
@@ -493,6 +494,7 @@ VALID = [
         "a b x y l1 l2 l3 r1 r2 r3 start back guide up down left right".split()
         + [f"{s}_analog_{d}" for s in ("left", "right") for d in ("up", "down", "left", "right")])))),
     ("a game's own anti-cheat code, no APK host", lambda r: (gd(r) / "testgame.aarch64").write_bytes((FIX / "hello.aarch64").read_bytes() + b"\0Rejected by Anti-Cheat\0")),
+    ("APK merged on the player's own phone", lambda r: pj(r, inst="Install the game from Google Play, merge it with AntiSplit M (Select from installed apps) and copy the APK, or the split APKs (base.apk, split_config.*.apk), to testgame/gamedata.")),
     ("CD-ROM in the instructions", lambda r: pj(r, inst="Copy the game folder from the CD-ROM to testgame/gamedata.")),
 ]
 

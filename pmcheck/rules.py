@@ -1845,7 +1845,7 @@ def _instruction_sources(port):
 
 _ROM_WORDS = re.compile(r"(?<!CD-)(?<!CD )(?<![/\w-])ROMs?\b(?!/)|\.(?:nds|gba|gbc|sfc|smc|nes|n64|z64|v64|3ds|cia|nsp|xci|wbfs)\b", re.I)
 _ROM_SOURCE = re.compile(r"\bdump(?:s|ed|ing)?\b|\bown (?:cartridges?|carts?|game cards?|discs?)\b|\bfrom (?:your|their) (?:cartridges?|carts?)\b", re.I)
-_APK_SITES = re.compile(r"\.(?:xapk|apkm)\b|\b(?:xapk|apkm)\b|\bAPK ?(?:Pure|Mirror|Combo)\b|\buptodown\b", re.I)
+_APK_SITES = re.compile(r"\.(?:xapk|apkm|aab)\b|\b(?:xapk|apkm)\b|\bAPK ?(?:Pure|Mirror|Combo)\b|\buptodown\b", re.I)
 
 
 @check
@@ -1868,8 +1868,10 @@ def data_source(port):
         if m:
             around = re.sub(r"\s+", " ", t[max(0, m.start() - 40):m.end() + 30]).strip()
             yield Finding("port.apk-source", WARN, f"`{rel}` mentions \"{m.group(0).strip()}\" (\"...{around}...\"). .xapk and .apkm are the formats of third-party APK sites "
-                          "(APKPure, APKMirror ...), so naming them points players there. The hard rules allow the store and the player's own device as sources.",
-                          file=rel, fix="Name the store (port.json's store field) and how to copy the installed app from the player's own device (the APK, or its split APKs); drop the site formats.")
+                          "(APKPure, APKMirror ...) and .aab is the bundle developers upload to the store, so naming them points players to those sites. "
+                          "The hard rules allow the store and the player's own device as sources.",
+                          file=rel, fix="Name the store (port.json's store field) and how to copy the installed app from the player's own device: its split APKs, "
+                          "or one APK merged on the phone (e.g. AntiSplit M's \"Select from installed apps\"), which is fine. Drop the site formats.")
             break
 
 
