@@ -257,3 +257,31 @@ def runtime_in_live_catalog(squashfs):
         return squashfs in json.loads(cache.read_text())
     except (OSError, ValueError, KeyError):
         return None
+
+
+# ---------------------------------------------------------------- port.listed
+# Both catalogs harbourmaster reads: a second port of a game that is already listed (often on the other repo) needs the crew first.
+CATALOGS = {
+    "PortMaster": "https://github.com/PortsMaster/PortMaster-New/releases/latest/download/ports.json",
+    "PortMaster Multiverse": "https://github.com/PortsMaster-MV/PortMaster-MV-New/releases/latest/download/ports.json",
+}
+# what may follow an already listed title in a new port's title and still name the same game
+LISTED_SUFFIXES = {"", "client", "port", "game", "pm", "portmaster", "android", "linux", "native", "apk"}
+
+
+def listed_ports():
+    """[(catalog, zip name, title)] of every port in both catalogs, cached for six hours in the temp folder,
+    or None when they cannot be fetched (offline, PMCHECK_OFFLINE=1)."""
+    if os.environ.get("PMCHECK_OFFLINE"):
+        return None
+    cache = Path(tempfile.gettempdir()) / "pmcheck-listed-ports.json"
+    try:
+        if not cache.exists() or time.time() - cache.stat().st_mtime > 6 * 3600:
+            out = []
+            for label, url in CATALOGS.items():
+                ports = json.loads(urllib.request.urlopen(url, timeout=15).read())["ports"]
+                out += [(label, name, (p.get("attr") or {}).get("title") or name) for name, p in ports.items()]
+            cache.write_text(json.dumps(out))
+        return [tuple(x) for x in json.loads(cache.read_text())]
+    except (OSError, ValueError, KeyError, AttributeError):
+        return None

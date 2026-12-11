@@ -206,6 +206,32 @@ class Planted(unittest.TestCase):
             make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', cfg, 1))
             self.assertNotIn("sh.log-split", rules_of(t))
 
+    def test_template_diff_explains_each_block(self):
+        # the blocks crossyroad's script had: each gets what it does and what already covers it
+        extra = ('cd "$GAMEDIR"\nmv -f "$GAMEDIR/log.txt" "$GAMEDIR/log.prev.txt" 2>/dev/null\n'
+                 'if [ "$(uname -m)" != aarch64 ]; then\n  pm_finish\n  exit 1\nfi\n'
+                 'hwdec_nodes=()\nif [ -d "$GAMEDIR/hwdec" ]; then\n  hwdec_prepare "$GAMEDIR/hwdec" && hwdec_nodes+=(x)\nfi\n'
+                 'hwdec_restore() {\n  for e in "${hwdec_nodes[@]}"; do\n    chmod 600 "$e"\n  done\n}\n'
+                 "trap 'hwdec_restore; pm_message_end' EXIT\n"
+                 'export SDL_GAMECONTROLLERCONFIG="${SDL_GAMECONTROLLERCONFIG:-$sdl_controllerconfig}"\n'
+                 '[ -n "${TG_A+x}" ] || export TG_A=1\n[ -n "${TG_B+x}" ] || export TG_B=1\n'
+                 'case "${TG_STICK:-}" in auto) export TG_STICK=1 ;; esac\n'
+                 '[ -f "$GAMEDIR/Game.dll.config" ] && cp -f "$GAMEDIR/Game.dll.config" "$GAMEDIR/x.config"\n')
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', extra, 1))
+            (Path(t) / "testgame" / "gamedata").mkdir()
+            port = load(t)
+            try:
+                f = next(x for x in run_all(port) if x.rule == "sh.template-diff")
+            finally:
+                port.cleanup()
+        for text in ("keeps the previous run's log", "port.json's \"arch\": [\"aarch64\"]", "only runs when `hwdec` exists",
+                     "part of the `hwdec` block", "`get_controls` already", "plain `export NAME=value`", "only acts when `TG_STICK` is set"):
+            self.assertIn(text, f.snippet)
+        rows = f.snippet.splitlines()
+        game_file = next(i for i, r in enumerate(rows) if "Game.dll.config" in r)
+        self.assertFalse(game_file + 1 < len(rows) and "never runs" in rows[game_file + 1], "a game file may be the player's: not 'never runs'")
+
     def test_ordinary_launcher_lines_are_not_template_diff(self):
         extra = ('cd "$GAMEDIR"\nBINARY=dhewm3\nGAME=""\n$ESUDO chmod +x "$GAMEDIR/launcher" "$GAMEDIR/$BINARY"\n'
                  'if [[ -z "$GAME" ]]; then\n  GAME=$(./launcher "$GAMEDIR")\n  pm_gptokeyb_finish\nfi\n'

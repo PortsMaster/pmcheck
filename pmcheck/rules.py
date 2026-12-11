@@ -15,10 +15,10 @@ import xml.etree.ElementTree as ET
 from functools import lru_cache
 from pathlib import Path
 
-from . import data, peers, templates
+from . import data, explain, peers, templates
 from .findings import Finding, ERROR, WARN, INFO
 from .ini import check_ini
-from .gptk import check_gptk
+from .gptk import check_gptk, unbound_only as gptk_unbound_only
 from . import scriptnorm
 
 CHECKS = []
@@ -1382,17 +1382,24 @@ def script_lean(port):
         extra = [(n, raw) for n, raw in extra if not ind or n != ind[0]]
         ref = f"the closest merged port, {peer['name']}: {peers.url(peer)}" if peer else "merged ports of the same kind"
         length = (f"{n_code} lines of code, where merged {k.replace('+', ' + ')} ports have a median of {med or data.SCRIPT_MEDIAN}. ") if n_code > limit else ""
+        # what each line does and what already covers it; lines the port really needs drop out of the list
+        ctx = explain.Context(port, text, json_load(port),
+                              [(rel, port.read_text(port.root / rel)) for rel, _ in _script_parts(port, s, code)[1:]])
+        why = {n: explain.explain(ctx, n, n) for n, _ in extra}
+        extra = [(n, raw) for n, raw in extra if why[n] != "NEEDED"]
         if len(extra) >= data.TEMPLATE_DIFF_MIN:
             blocks = []
             for n, raw in extra:
-                if blocks and n - blocks[-1][1] <= 2:
+                if blocks and n - blocks[-1][1] <= 2 and why[n] == blocks[-1][3]:
                     blocks[-1][1] = n
                 else:
-                    blocks.append([n, n, raw])
+                    blocks.append([n, n, raw, why[n]])
+            known = sum(1 for b in blocks if b[3])
             compare = f"Compare it with {templates.describe(keys)}" + (f" and with {peer['name']}, the closest merged port: {peers.url(peer)}" if peer else "")
             yield Finding("sh.template-diff", INFO, f"{length}Nothing below is an error. {len(extra)} lines differ from the template and the closest merged port, so reviewers will ask what each one is for. "
-                          "The ones PortMaster or the runtime already handle can go; the rest are fine with a one-line comment.",
-                          file=f, line=extra[0][0], snippet=_listing(blocks),
+                          + (f"Under each block: what it does and what PortMaster, port.json or the port's own setup already does instead ({known} of {len(blocks)} blocks). " if known else "")
+                          + "Blocks with no note are not something PortMaster does: they are fine with a one-line comment naming the device that needs them.",
+                          file=f, line=extra[0][0], snippet=_explained_listing(blocks),
                           fix=f"{compare}. Keep a block when a real device needs it, with a one-line comment saying which.")
         elif length:
             yield Finding("sh.length", INFO, f"{length}It follows its template otherwise.", file=f, fix=f"Compare it with {ref} to see what can be shorter.")
@@ -1812,6 +1819,107 @@ def drm_wording(port):
                           file=rel, fix="Describe a source that gives usable files as they are (the store's own download, the disc, a plain copy from the player's own device), or ask the crew first.")
             break
 
+
+def _instruction_sources(port):
+    """[(file, text)] of what tells the player where the game files come from: port.json inst/desc (read as text when it
+    doesn't parse), the README, the launch scripts and the text files in the data folders."""
+    pj = json_load(port)
+    pjf = port.meta_file("port.json")
+    if isinstance(pj, dict):
+        attr = pj.get("attr") or {}
+        pj_text = " ".join(str(attr.get(k) or "") for k in ("inst", "inst_md", "desc"))
+    else:
+        pj_text = port.read_text(pjf) if pjf else ""
+    sources = [(port.rel(pjf) if pjf else "port.json", pj_text)]
+    readme = port.meta_file("README.md")
+    if readme:
+        sources.append((port.rel(readme), port.read_text(readme)))
+    for sc in port.scripts:
+        sources.append((port.rel(sc), script_text(port, sc)))
+    for sub in ("gamedata", "roms", "data"):
+        d = port.gamedir / sub
+        if d.is_dir():
+            sources += [(port.rel(q), port.read_text(q)) for q in sorted(d.iterdir()) if q.is_file() and q.suffix.lower() in (".txt", ".md") and q.stat().st_size < 50_000]
+    return sources
+
+
+_ROM_WORDS = re.compile(r"(?<!CD-)(?<!CD )(?<![/\w-])ROMs?\b(?!/)|\.(?:nds|gba|gbc|sfc|smc|nes|n64|z64|v64|3ds|cia|nsp|xci|wbfs)\b", re.I)
+_ROM_SOURCE = re.compile(r"\bdump(?:s|ed|ing)?\b|\bown (?:cartridges?|carts?|game cards?|discs?)\b|\bfrom (?:your|their) (?:cartridges?|carts?)\b", re.I)
+_APK_SITES = re.compile(r"\.(?:xapk|apkm)\b|\b(?:xapk|apkm)\b|\bAPK ?(?:Pure|Mirror|Combo)\b|\buptodown\b", re.I)
+
+
+@check
+def data_source(port):
+    """The hard rules: the player brings their own copy from one legitimate, named place. ROMs only come legitimately from
+    the player's own cartridges, and .xapk/.apkm files come from third-party APK sites, not from a store or the player's phone."""
+    if port.gamedir is None:
+        return
+    sources = _instruction_sources(port)
+    scripts = {port.rel(sc) for sc in port.scripts}   # launch scripts are full of /roms/ paths
+    rom = next(((rel, m) for rel, t in sources if rel not in scripts for m in [_ROM_WORDS.search(t)] if m), None)
+    if rom and not any(_ROM_SOURCE.search(t) for _, t in sources):
+        rel, m = rom
+        yield Finding("port.rom-source", WARN, f"The port asks for ROM files (`{rel}`: \"{m.group(0)}\") but doesn't say where they legitimately come from. "
+                      "The hard rules: the player brings their own copy, and the instructions name one legitimate source; for cartridge games that is "
+                      "a dump of the player's own cartridge. No ROM sites, not even by hint.",
+                      file=rel, fix="Say in port.json's inst, the README and the data folder's instruction file that the ROMs are dumps of the player's own cartridges.")
+    for rel, t in sources:
+        m = _APK_SITES.search(t)
+        if m:
+            around = re.sub(r"\s+", " ", t[max(0, m.start() - 40):m.end() + 30]).strip()
+            yield Finding("port.apk-source", WARN, f"`{rel}` mentions \"{m.group(0).strip()}\" (\"...{around}...\"). .xapk and .apkm are the formats of third-party APK sites "
+                          "(APKPure, APKMirror ...), so naming them points players there. The hard rules allow the store and the player's own device as sources.",
+                          file=rel, fix="Name the store (port.json's store field) and how to copy the installed app from the player's own device (the APK, or its split APKs); drop the site formats.")
+            break
+
+
+@check
+def anticheat(port):
+    """A compatibility host for a closed Android client (it loads an .apk and drives its Java side through JNI) that also
+    answers the game's anti-cheat calls: the port, not the game, decides what the online game's anti-cheat sees.
+    A game's own anti-cheat code (open-source clients, servers, the EOS SDK) is not this."""
+    for p in port.files():
+        rel = port.rel(p)
+        if "gamedata" in rel.lower() or not is_elf(p):
+            continue
+        try:
+            b = p.read_bytes()
+        except OSError:
+            continue
+        if not (re.search(rb"\.apk\b", b) and re.search(rb"JNI_OnLoad|GetStaticMethodID", b)):
+            continue
+        m = re.search(rb"[A-Za-z_$/]*(?:AntiCheat|Anticheat|anti_cheat)[A-Za-z_]*", b)
+        if m:
+            what = m.group(0).decode("ascii", "replace")
+            yield Finding("files.anticheat", WARN, f"`{rel}` runs the game's Android client and implements its anti-cheat hooks (`{what}`), so the port, not the game, "
+                          "answers what the online game's anti-cheat asks. The hard rules count that as a workaround unless the game's owner agrees, and players' "
+                          "accounts are at risk without that OK.",
+                          file=rel, fix="Ask the crew before going further, and get the game owner's written OK for running the client this way; link it in the PR.")
+
+
+@check
+def listed(port):
+    """A second port of a game the catalogs already list (main or Multiverse): the crew decides whether both are wanted."""
+    pj = json_load(port)
+    if not isinstance(pj, dict):
+        return
+    name = str(pj.get("name") or "").lower()
+    title = str((pj.get("attr") or {}).get("title") or "")
+    norm = lambda t: re.sub(r"[^a-z0-9]", "", t.lower())
+    mine = norm(title)
+    if len(mine) < 5:
+        return
+    for label, zipname, other in data.listed_ports() or []:
+        if zipname.lower() == name:
+            return   # an update of the port itself
+    for label, zipname, other in data.listed_ports() or []:
+        o = norm(other)
+        if len(o) >= 5 and (mine.startswith(o) and mine[len(o):] in data.LISTED_SUFFIXES or o.startswith(mine) and o[len(mine):] in data.LISTED_SUFFIXES):
+            yield Finding("port.listed", INFO, f"{label} already lists \"{other}\" ({zipname}). A second port of the same game needs the crew's OK, and the porter of the listed one is worth asking first.",
+                          file=port.rel(port.meta_file("port.json")) if port.meta_file("port.json") else "port.json",
+                          fix="Say in the PR how this port differs from the listed one, or improve that one with its porter.")
+            return
+
 @check
 def placeholders(port):
     """Template text the porter never filled in (PORTER_NAME in port.json and the licence, PROJECT_URL in the testing thread)."""
@@ -2026,6 +2134,19 @@ def script_platform(port):
                 break
 
 
+def _explained_listing(blocks, limit=16, width=70):
+    """sh.template-diff blocks [(first, last, text, why)]: each line range, then '-> why' under it when known."""
+    rows = []
+    for a, b, t, why in blocks[:limit]:
+        nums = f"{a}-{b}" if a != b else f"{a}"
+        rows.append(f"{nums:<8}{t[:width]}{'...' if len(t) > width else ''}")
+        if why:
+            rows.append(f"{'':8}-> {why}.")
+    if len(blocks) > limit:
+        rows.append(f"... and {len(blocks) - limit} more")
+    return "\n".join(rows)
+
+
 def _listing(blocks, limit=12, width=70):
     """Line blocks [(first, last, first line's text)] as a code listing: '79-100  apply_button_swaps() {'."""
     rows = []
@@ -2135,6 +2256,22 @@ def _script(port, s):
             what = f"{len(blank)} blank binding{'s' if len(blank) != 1 else ''}" if blank else "no bindings"
             yield Finding("sh.gptokeyb-classic", WARN, f"Classic gptokeyb with {port.rel(target)}, which has {what}. Blank values don't unbind: classic gptokeyb's compiled-in default keys stay active (double input).",
                           file=f, line=n, fix=f'Use gptokeyb2: $GPTOKEYB2 "<binary>" & with no -c for the kill switch alone, or an .ini that maps only what is needed.')
+            continue
+        # every listed button is \" (no key), so the file is meant as a kill switch only; the buttons it leaves out keep their built-in keys
+        left_out = gptk_unbound_only(port.read_text(target))
+        if left_out:
+            sticks = [b for b in left_out if "_analog_" in b]
+            parts = []
+            if any(b.startswith("left_analog") for b in sticks):
+                parts.append("the left stick sends " + "/".join(left_out[f"left_analog_{d}"].upper() for d in ("up", "left", "down", "right") if f"left_analog_{d}" in left_out))
+            if any(b.startswith("right_analog") for b in sticks):
+                parts.append("the right stick " + "/".join(left_out[f"right_analog_{d}"].title() for d in ("up", "down", "left", "right") if f"right_analog_{d}" in left_out))
+            parts += [f"{'Guide' if b == 'guide' else b.title() if b in ('back', 'start') else b.upper()} {'a ' if 'click' in v else ''}{v if 'click' in v else v.title()}"
+                      for b, v in left_out.items() if b not in sticks]
+            yield Finding("sh.gptokeyb-classic", WARN, f"{port.rel(target)} sets every button it lists to no key (`\\\"`), so it is meant as a kill switch only, "
+                          f"but it leaves out {len(left_out)} inputs and classic gptokeyb keeps its built-in keys for those: {', '.join(parts)}. "
+                          "A game that reads the pad itself gets these as keyboard input too.",
+                          file=f, line=n, fix='For the kill switch alone: `$GPTOKEYB2 "<binary>" &` with no `-c` and no .gptk. Or list the missing inputs with `\\"` as well.')
     # The kill-switch name: gptokeyb runs `pkill -9 '<name>'` against the 15-character comm, so a plain name is enough
     for n, l in grep(r"^\s*\$\{?GPTOKEYB2?\}?\"?\s"):
         try:
@@ -2258,6 +2395,18 @@ def _script(port, s):
         yield Finding("sh.env-knobs", WARN, f"Override switches read from the environment that nothing sets: {', '.join(names[:8])}{' and more' if len(names) > 8 else ''}. "
                       "Players start ports from the menu, where these can't be set, so they look like switches from testing.",
                       file=f, line=knobs[names[0]], fix="Keep the one path the port uses and drop the switches.")
+    # [ -n "${X+x}" ] || export X=value: a default only for when the environment has none, in the script or a file it sources (port.env)
+    guards = [(where, n, v) for where, c in _script_parts(port, s)
+              for n, l in [(n, l) for n, l in enumerate(port.read_text(port.root / where).splitlines(), 1) if not l.strip().startswith("#")]
+              for v in re.findall(r"\[\[?\s+-[nz]\s+\"?\$\{(\w+)\+x\}\"?\s*\]\]?\s*(?:\|\||&&)\s*export\s+\1=", l)]
+    if guards:
+        names = list(dict.fromkeys(v for _, _, v in guards))
+        places = sorted({w for w, _, _ in guards})
+        yield Finding("sh.env-knobs", WARN, f"{', '.join(f'`{v}`' for v in names[:8])}{' and more' if len(names) > 8 else ''} "
+                      f"{'are' if len(names) > 1 else 'is'} only set when the environment doesn't have {'them' if len(names) > 1 else 'it'} already "
+                      f"(`[ -n \"${{X+x}}\" ] || export X=...`, in {', '.join(f'`{p}`' for p in places)}). Players start ports from the menu, so only the default ever applies; "
+                      "the guard only matters for someone testing from a shell.",
+                      file=guards[0][0], line=guards[0][1], fix="Keep the values the port needs as plain `export X=value` lines and drop the guards.")
     # libgl_default.txt finds gl4es.<arch>/ and libs.<arch>/ through $PWD
     gl_lines = grep(r"^\s*(source|\.)\s+.*libgl_(\$\{?CFW_NAME\}?|default)\.txt")
     if gl_lines and port.gamedir is not None and any(d.is_dir() and d.name.startswith(("gl4es", "libs")) for d in port.gamedir.iterdir()):

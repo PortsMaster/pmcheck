@@ -51,6 +51,7 @@ Severity: "error" = breaks on a device; "warning" = likely problem with low impa
 - gameinfo.xml: `<path>./Script Name.sh</path>`, `<image>./<gamedir>/screenshot.png</image>` (or cover.png if shipped), `<releasedate>YYYYMMDDT000000</releasedate>`.
 
 ## Things only you can catch (focus here)
+- PortMaster's hard rules on game data: no copyrighted data shipped, downloaded or linked; the instructions name one legitimate source (a store, the original disc, the player's own device or a dump of their own cartridge); no DRM, licence, purchase-check or anti-cheat workarounds. Report instructions that hint at unofficial sources (APK or ROM sites, "abandonware") or a setup that removes a protection. The crew decides borderline cases: say what the port does, not that it is forbidden.
 - Script logic that is wrong or fragile: a missing-file or missing-PortMaster branch that shows a message but doesn't `exit`, unquoted paths with spaces, wrong `cd`, logs written outside the port folder, cleanup/unmount missing on exit paths, hidden env overrides, dead code.
 - README / port.json `inst` / launch-script messages disagreeing about what files the user must supply and where.
 - README controls table not matching the `.ini` mapping (check every row against the actual bindings, including hotkey states).

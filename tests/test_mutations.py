@@ -325,6 +325,17 @@ MUTATIONS = [
     ("redirect into controlfolder", insert('echo x > "${controlfolder}/note.txt"\n'), "sh.controlfolder-write", "ERROR"),
     ("many lines no example or merged port has", insert("".join(f'if [ -f "$GAMEDIR/flag{i}" ]; then touch "$GAMEDIR/done{i}"; fi\n' for i in range(8))),
      "sh.template-diff", "INFO"),
+    # found on crossyroad / pokemmoclient (2026-12)
+    ("default only when the environment has none", insert('[ -n "${TESTGAME_FPS+x}" ] || export TESTGAME_FPS=30\n'), "sh.env-knobs", "WARN"),
+    ("env guard in a sourced port.env", both(write("testgame/port.env", '[ -n "${TESTGAME_GL+x}" ] || export TESTGAME_GL=1\n'),
+                                             insert('source "$GAMEDIR/port.env"\n')), "sh.env-knobs", "WARN"),
+    ("kill-switch .gptk that leaves the sticks out", lambda r: gptk(r, "".join(f"{b} = \\\"\n" for b in "a b x y l1 l2 r1 r2 start back up down left right".split())),
+     "sh.gptokeyb-classic", "WARN"),
+    ("ROMs with no source", lambda r: pj(r, inst="Put your ROM files (.nds) in testgame/roms."), "port.rom-source", "WARN"),
+    (".xapk named as a source", lambda r: pj(r, inst="Copy the game's APK or .xapk to testgame/gamedata."), "port.apk-source", "WARN"),
+    ("APK host answering anti-cheat calls", lambda r: (gd(r) / "testgame.aarch64").write_bytes((FIX / "hello.aarch64").read_bytes()
+                                                                                              + b"\0./base.apk\0JNI_OnLoad\0attachAntiCheatServices\0"),
+     "files.anticheat", "WARN"),
 ]
 
 # (name, change): valid ways of writing a port; must add no ERROR or WARN
@@ -477,6 +488,12 @@ VALID = [
                                    '    if ! gunzip -c "$ARCHIVE_FILE" | tar --no-same-owner -xf -; then\n'
                                    '        pm_show_error "Could not extract" --title "Extraction failed"\n        exit 1\n    fi\n'
                                    '    $ESUDO rm -f "$ARCHIVE_FILE"\nfi\n')),
+    ("ROMs dumped from the player's own cartridges", lambda r: pj(r, inst="Put ROM dumps of your own cartridges (.gba) in testgame/roms.")),
+    ("kill-switch .gptk that lists every input", lambda r: gptk(r, "".join(f"{b} = \\\"\n" for b in (
+        "a b x y l1 l2 l3 r1 r2 r3 start back guide up down left right".split()
+        + [f"{s}_analog_{d}" for s in ("left", "right") for d in ("up", "down", "left", "right")])))),
+    ("a game's own anti-cheat code, no APK host", lambda r: (gd(r) / "testgame.aarch64").write_bytes((FIX / "hello.aarch64").read_bytes() + b"\0Rejected by Anti-Cheat\0")),
+    ("CD-ROM in the instructions", lambda r: pj(r, inst="Copy the game folder from the CD-ROM to testgame/gamedata.")),
 ]
 
 

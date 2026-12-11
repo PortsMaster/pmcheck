@@ -25,7 +25,31 @@ BUTTONS |= STICKS
 MOUSE_MOVE = {f"mouse_movement_{d}" for d in ("up", "down", "left", "right")}
 NUMERIC = set("deadzone deadzone_scale deadzone_delay deadzone_y deadzone_x deadzone_triggers dpad_mouse_step "
               "mouse_slow_scale mouse_scale mouse_delay repeat_delay repeat_interval".split())
+# classic gptokeyb's built-in keys (src/structs.h): a button the file never names keeps these
+DEFAULTS = {
+    "back": "esc", "start": "enter", "guide": "enter", "a": "x", "b": "z", "x": "c", "y": "a",
+    "l1": "right shift", "l2": "home", "l3": "left click", "r1": "left shift", "r2": "end", "r3": "right click",
+    "up": "up", "down": "down", "left": "left", "right": "right",
+    "left_analog_up": "w", "left_analog_down": "s", "left_analog_left": "a", "left_analog_right": "d",
+    "right_analog_up": "end", "right_analog_down": "home", "right_analog_left": "left", "right_analog_right": "right",
+}
 DEADZONE_MODES = {"axial", "radial", "scaled_radial", "sloped_axial", "sloped_scaled_axial", "hybrid", "default"}
+
+
+def unbound_only(text):
+    """For a file whose every button is \\" (no key, a kill-switch-only file): {button: built-in key} of the buttons it never
+    names, which classic gptokeyb still sends. None when the file maps any real key."""
+    named = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = (x.strip() for x in s.split("=", 1))
+        named[k] = re.split(r"\s+#", v, 1)[0].strip()
+    buttons = {k: v for k, v in named.items() if k in BUTTONS}
+    if not buttons or any(v != EMPTY for v in buttons.values()):
+        return None
+    return {k: v for k, v in DEFAULTS.items() if k not in named}
 
 
 def check_gptk(text, f, g2=False):
