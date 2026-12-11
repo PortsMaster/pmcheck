@@ -1769,8 +1769,18 @@ def script_hygiene(port):
             if hp:
                 yield Finding("patcher.hardcoded-path", INFO, f"The patchscript names a device path (`{hp[1][:70]}`, line {hp[0]}). The ports folder is `/roms`, `/storage` or `/mnt/...` depending on the CFW, "
                               "so the path is wrong on the others. 1 of 135 merged patchscripts does this.", file=f, line=hp[0], fix='Use `$GAMEDIR`, `$directory` or `$controlfolder`.')
+            sw = [(n, l) for n, l in L if re.search(r"(?:>>?|\btouch\s+|\brm\s+(?:-\w+\s+)*)\s*[\"']?/(?:run|etc|sys|var|usr|opt|boot)/[\w./-]+", l)]
+            if sw:
+                trap = any(re.match(r"\s*trap\b.*\bEXIT\b", l) for _, l in L)
+                yield Finding("patcher.system-write", INFO, f"The patchscript writes outside the port folder (`{sw[0][1].strip()[:70]}`, line {sw[0][0]})"
+                              + ("; its EXIT trap undoes it" if trap else "") + ". The hard rules: a port stays in its own folder, changes nothing in the CFW "
+                              "permanently and undoes runtime changes on exit; writing a CFW's own files needs the crew's OK.",
+                              file=f, line=sw[0][0], fix="Say in the PR which CFW file it writes and why, or leave the CFW's files alone.")
             top = data.PORT_FILES["patchscript"]["max"]
-            if len(code) > top:
+            # portmaster-unity's generated setup is the same in every port made with it (merged hollowknight's has 282 lines);
+            # the porter's own part is setup/hooks/ and setup.env, not this file
+            generated = re.search(r"pmunity port new|portmaster-unity", "\n".join(body.splitlines()[:12]))
+            if len(code) > top and not generated:
                 yield Finding("patcher.length", INFO, f"The patchscript has {len(code)} lines of code. Merged patchscripts have a median of {data.PORT_FILES['patchscript']['p50']} and at most {top}.",
                               file=f, fix="Split the work the game itself could do out of the patch step, and keep the patchscript to extracting, patching and cleaning up.")
 
@@ -1878,6 +1888,16 @@ def data_source(port):
         return
     sources = _instruction_sources(port)
     scripts = {port.rel(sc) for sc in port.scripts}   # launch scripts are full of /roms/ paths
+    # the download steps port.json gives (a Steam depot) missing from the README or the data folder's instruction file
+    pj_rel, pj_text = sources[0]
+    dep = re.search(r"download_depot\s+(\d+)\s+(\d+)", pj_text)
+    if dep:
+        lacking = [rel for rel, t in sources[1:] if rel not in scripts and re.search(r"(readme\.md|\.txt)$", rel, re.I)
+                   and not re.search(r"download_depot\s+" + dep.group(1) + r"\s+" + dep.group(2), t)]
+        if lacking:
+            yield Finding("readme.inst-steps", INFO, f"port.json's inst gives the Steam command `{dep.group(0)}`, but {', '.join(f'`{r}`' for r in lacking)} "
+                          f"{'don' if len(lacking) > 1 else 'doesn'}'t. A player who reads only the README or the file in the empty data folder can't get the files the port needs.",
+                          file=lacking[0], fix="Give the same download steps (depot command, where Steam saves it, what to copy) everywhere the player reads them.")
     rom = next(((rel, m) for rel, t in sources if rel not in scripts for m in [_ROM_WORDS.search(t)] if m), None)
     if rom and not any(_ROM_SOURCE.search(t) for _, t in sources):
         rel, m = rom

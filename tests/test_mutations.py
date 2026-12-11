@@ -346,6 +346,12 @@ MUTATIONS = [
               '  sed -i \'s/Cybion/Someone/g\' "$GAMEDIR/.patcher/main.lua"\n  $LOVE_RUN "$GAMEDIR/.patcher" -f "$PATCHER_FILE"\n}\n'),
         insert('export PATCHER_FILE="$GAMEDIR/setup/patchscript"\nsource "$GAMEDIR/setup/own-patcher"\nrun_own\n')),
      "sh.patcher-copy", "WARN"),
+    # found on untitledgoose (portmaster-unity)
+    ("Steam depot command only in port.json", both(write("testgame/gamedata/PUT_GAME_FILES_HERE.txt", "Put the game here.\n"),
+        lambda r: pj(r, inst="Run download_depot 837470 837472 in the Steam console and copy the folder to testgame/gamedata.")),
+     "readme.inst-steps", "INFO"),
+    ("patchscript writes a CFW file", both(insert('export PATCHER_FILE="$GAMEDIR/tools/patchscript"\nsource "$controlfolder/utils/patcher.txt"\n'),
+        write("testgame/tools/patchscript", '#!/bin/bash\necho $$ > /run/muos/idle_game_inhibit\n')), "patcher.system-write", "INFO"),
 ]
 
 # (name, change): valid ways of writing a port; must add no ERROR or WARN

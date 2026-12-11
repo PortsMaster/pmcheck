@@ -259,6 +259,16 @@ class Planted(unittest.TestCase):
         self.assertIn("2 more lines have a comment.", out)
         self.assertIn("Never runs:%0A- Lines 3-5", github([f]))
 
+    def test_generated_unity_patchscript_has_no_length_note(self):
+        # portmaster-unity's setup is the same in every port made with it (merged hollowknight's has 282 code lines)
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', 'cd "$GAMEDIR"\nexport PATCHER_FILE="$GAMEDIR/tools/patchscript"\n'
+                                                              'source "$controlfolder/utils/patcher.txt"\n', 1))
+            p = Path(t) / "testgame" / "tools"
+            p.mkdir()
+            (p / "patchscript").write_text("#!/bin/bash\n# First-run setup (made with `pmunity port new`)\n" + "echo x\n" * 300)
+            self.assertNotIn("patcher.length", rules_of(t))
+
     def test_ordinary_launcher_lines_are_not_template_diff(self):
         extra = ('cd "$GAMEDIR"\nBINARY=dhewm3\nGAME=""\n$ESUDO chmod +x "$GAMEDIR/launcher" "$GAMEDIR/$BINARY"\n'
                  'if [[ -z "$GAME" ]]; then\n  GAME=$(./launcher "$GAMEDIR")\n  pm_gptokeyb_finish\nfi\n'
