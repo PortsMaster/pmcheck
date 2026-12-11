@@ -498,6 +498,8 @@ VALID = [
     ("ArkOS asoundrc restored from the CFW backup", insert('if [ ! -f ~/.asoundrc ] && [ -f ~/.asoundrcbak ]; then\n  $ESUDO cp ~/.asoundrcbak ~/.asoundrc\nfi\n')),
     ("asoundrc created only when the CFW has none", insert('if [ ! -f "${HOME}/.asoundrc" ]; then\n  printf "pcm.!default { type plug }\\n" > "${HOME}/.asoundrc"\nfi\n')),
     ("own XNA content in the game's data folder", write("testgame/gamedata/Content/font.xnb", b"XNBw")),
+    ("new game by its own porter", lambda r: (gameinfo(r, "<developer>Someone</developer>", "<developer>Cebion</developer>"),
+                                              gameinfo(r, "20260101T000000", __import__("datetime").date.today().strftime("%Y%m%dT000000")))),
     ("pm_message, sleep, exit", insert('if [ ! -f data.pak ]; then\n  pm_message "data.pak missing"\n  sleep 10\n  pm_finish\n  exit 1\nfi\n')),
     ("stderr captured for the error message", insert('./testgame.aarch64 --install 2> install.err\nERROR=$(sed "s/^x//" install.err)\n')),
     ("game output teed to a second file", insert('./testgame.aarch64 > >(tee "$GAMEDIR/server.log") 2>&1 &\n')),

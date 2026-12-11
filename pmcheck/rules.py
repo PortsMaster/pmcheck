@@ -481,7 +481,11 @@ def gameinfo(port):
             rd = datetime.date(int(get("releasedate")[:4]), int(get("releasedate")[4:6]), int(get("releasedate")[6:8]))
         except ValueError:
             rd = None
-        if rd and (rd - datetime.date.today()).days > -data.RELEASEDATE_RECENT_DAYS:
+        # a game its own author ports can be weeks old (porter named in <developer>); only a future date is wrong then
+        pj = json_load(port)
+        porters = [str(x).lower() for x in ((pj.get("attr") or {}).get("porter") or [])] if isinstance(pj, dict) else []
+        own = any(x and x in (get("developer") + " " + get("publisher")).lower() for x in porters)
+        if rd and (rd - datetime.date.today()).days > -data.RELEASEDATE_RECENT_DAYS and not (own and rd <= datetime.date.today()):
             yield Finding("gameinfo.releasedate", INFO, f"<releasedate> {get('releasedate')} is {'in the future' if rd > datetime.date.today() else 'within the last few weeks'}. "
                           "It is the game's own first release date, not the day the port was made.", file=f,
                           fix="Use the date the game first came out (Wikipedia, the store page or the project's first release).")
