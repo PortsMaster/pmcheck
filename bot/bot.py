@@ -254,7 +254,7 @@ async def run_pmcheck_md_from(result):
     """Render markdown from the JSON result (avoids a second check and a second Gemini call)."""
     from pmcheck.findings import Finding
     from pmcheck.report import markdown
-    fs = [Finding(**{k: f.get(k, "" if k not in ("line",) else 0) for k in ("rule", "severity", "message", "file", "line", "fix", "snippet")})
+    fs = [Finding(**{k: f.get(k, {"line": 0, "listing": []}.get(k, "")) for k in ("rule", "severity", "message", "file", "line", "fix", "snippet", "listing")})
           for f in result["findings"]]
     return markdown(result["port"], fs, result.get("ai"))
 

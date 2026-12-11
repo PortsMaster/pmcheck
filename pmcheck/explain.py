@@ -1,9 +1,9 @@
 """Per-block explanations for sh.template-diff: what each listed block does and what PortMaster, port.json or the
 port's own setup already does instead, so the porter knows why a reviewer asks about it.
 
-explain(ctx, first, last) returns the text for a block, "NEEDED" when the block is justified (it is then left out of the
-listing), or None when there is no specific reason. Context is built once per script by Context(port, script_text,
-port_json, helpers). Every text describes the script, never the porter.
+explain(ctx, first, last) returns (group, reason) for a block: the group says what to do with it (GROUPS), the reason is
+one short sentence. NEEDED blocks are left out of the listing; (None, None) means no specific reason is known. Context is
+built once per script by Context(port, script_text, port_json, helpers). Every text describes the script, never the porter.
 """
 import json
 import re
@@ -189,16 +189,27 @@ def functions(raw):
 
 
 # ---------------------------------------------------------------- the explanations, most specific first
+NEEDED = ("needed", None)
+# group -> heading in the listing, in this order; None: no explainer knows the block
+GROUPS = {
+    "dead": "Never runs",
+    "drop": "Can go (PortMaster, port.json or the port's own setup already does it)",
+    "shorter": "Shorter form",
+    "fix": "Needs a fix",
+    "ask": "Needs the crew's OK",
+    None: "Not in the template (fine with a one-line comment saying which device needs it)",
+}
+
+
 def _dead(ctx, n, block):
     for k in range(n[0], n[1] + 1):
         p = ctx.dead_path(k)
         if p:
-            return (f"only runs when `{p}` exists, but the port doesn't ship it and nothing in the port creates it, "
-                    "so it never runs (unless the game itself makes it). Drop it")
+            return "dead", f"`{p}` isn't in the port and nothing creates it (unless the game does)"
     path = next((p for v, p in ctx.dead_names.items() if re.search(r"\b" + re.escape(v) + r"\b", block)), None)
     path = path or next((ctx.dead_names[f] for f, (a, b) in functions(ctx.raw).items() if f in ctx.dead_names and a <= n[0] <= b), None)
     if path:
-        return f"part of the `{path}` block, which never runs. Drop it with that block"
+        return "dead", f"only used by the `{path}` block, which never runs"
     return None
 
 
@@ -207,23 +218,28 @@ def _needed_export(ctx, n, block):
     m = re.fullmatch(r"\s*export((?:\s+[A-Za-z_]\w*)+)\s*", block)
     if not m or not ctx.patcher:
         return None
-    names = m.group(1).split()
-    template = {"GAMEDIR", "controlfolder"}
-    if all(v in template or re.search(r"\$\{?" + v + r"\b", ctx.patcher[1]) for v in names):
-        return "NEEDED"
+    if all(v in ("GAMEDIR", "controlfolder") or re.search(r"\$\{?" + v + r"\b", ctx.patcher[1]) for v in m.group(1).split()):
+        return NEEDED
+    return None
+
+
+def _patcher_questions(ctx, n, block):
+    """PATCHER_QUESTIONS for a questions file the port ships: the Patcher's own way to ask setup questions."""
+    m = re.search(r"\[\[?\s+-f\s+" + GD + r"([\w./-]+)\"?\s*\]\]?\s*&&\s*export\s+PATCHER_QUESTIONS=", block)
+    if m and ctx.gamedir is not None and (ctx.gamedir / m.group(1)).is_file():
+        return NEEDED
     return None
 
 
 def _log_rotation(ctx, n, block):
     if re.search(r"\b(mv|cp)\b[^#\n]*log\.txt[^#\n]*\blog[\w.]*\.(txt|log)|log\.(prev|old|bak|1)\b", block):
-        return "keeps the previous run's log. That helps while testing; testers attach the log.txt of the run that failed. Drop it"
+        return "drop", "keeps the previous log, a testing aid; testers send the log.txt of the run that failed"
     return None
 
 
 def _device_echo(ctx, n, block):
     if re.search(r"^\s*(echo|printf)\b", block, re.M) and re.search(r"\$\{?(CFW_NAME|DEVICE_NAME|DISPLAY_WIDTH|DEVICE_RAM)|/proc/meminfo", block):
-        return ("writes the device details into log.txt. Harmless, but testers name their device in the report anyway, so reviewers usually ask "
-                "for it to go")
+        return "drop", "writes the device details to the log, a testing aid; testers name their device anyway"
     return None
 
 
@@ -232,15 +248,13 @@ def _arch_check(ctx, n, block):
         return None
     arch = ctx.arch()
     if arch:
-        return (f"stops on other CPUs, but port.json's \"arch\": {json.dumps(arch)} already keeps PortMaster from offering the port anywhere else "
-                "(and `uname -m` would be $DEVICE_ARCH). Drop it")
-    return "stops on other CPUs: set port.json's \"arch\" instead, then PortMaster only offers the port where it runs. Drop the check"
+        return "drop", f"port.json's `\"arch\": {json.dumps(arch)}` already keeps PortMaster from offering the port elsewhere"
+    return "shorter", "set port.json's `arch` instead; PortMaster then only offers the port where it runs"
 
 
 def _dev_nodes(ctx, n, block):
     if re.search(r"\b(chmod|chgrp|chown)\b[^#\n]*(?<![>&\d])\s/dev/(?!null\b)|/dev/(?!null\b)[\w/]+\s+/dev/(?!null\b)", block):
-        return ("changes the permissions of system device nodes. A port leaves the CFW as it is; a change like this, even one undone on exit, "
-                "needs the crew's OK first")
+        return "ask", "changes system device permissions; a port leaves the CFW as it is, even if it undoes the change on exit"
     return None
 
 
@@ -249,26 +263,22 @@ def _trap_exit(ctx, n, block):
     if not m:
         return None
     if "pm_message_end" not in m.group(2):
-        return ("replaces the EXIT trap funcs.txt sets, so `pm_message_end` no longer runs at exit and a `pm_message` card can stay on screen. "
-                "Add `pm_message_end` to this trap, or drop the trap if it only logs")
+        return "fix", "replaces funcs.txt's EXIT trap, so `pm_message_end` no longer runs and a message card can stay up; add it to the trap"
     own = [f for f in functions(ctx.raw) if re.search(r"\b" + re.escape(f) + r"\b", m.group(2))]
-    what = f" ({', '.join(f'`{c}`' for c in own)})" if own else ""
-    return ("replaces the EXIT trap funcs.txt sets (`pm_message_end`). It is only needed to undo something the script changed"
-            f"{what}; when that block goes, this line goes too")
+    what = ", ".join(f"`{c}`" for c in own) or "its own clean-up"
+    return None if not own else ("drop", f"replaces funcs.txt's EXIT trap only to run {what}; it goes when that block goes")
 
 
 def _env_guard(ctx, n, block):
     if not re.search(r"\[\[?\s+-[nz]\s+\"?\$\{(\w+)\+x\}\"?\s*\]\]?\s*(?:\|\||&&)\s*export\s+\1=", block):
         return None
     where = "port.env" if any(r.endswith("port.env") for r, _ in ctx.helpers) else "the script"
-    return ("sets the value only when the environment doesn't have it already. Players start ports from the menu, so only the default "
-            f"ever applies: write each one as a plain `export NAME=value` line in {where}")
+    return "shorter", f"from the menu only the default ever applies: plain `export NAME=value` lines in {where}"
 
 
 def _controller_default(ctx, n, block):
     if re.search(r"SDL_GAMECONTROLLERCONFIG=\"?\$\{SDL_GAMECONTROLLERCONFIG:?-", block):
-        return ("keeps an SDL_GAMECONTROLLERCONFIG from the environment first, which nothing sets for a port; `get_controls` already "
-                "puts the device's mapping in $sdl_controllerconfig. Template: `export SDL_GAMECONTROLLERCONFIG=\"$sdl_controllerconfig\"`")
+        return "shorter", "`get_controls` already sets the mapping: `export SDL_GAMECONTROLLERCONFIG=\"$sdl_controllerconfig\"`"
     return None
 
 
@@ -282,34 +292,29 @@ def _knob(ctx, n, block):
         assigned_elsewhere = any(re.search(r"(?:^|[\s;(&|])(?:export\s+)?" + v + r"=(?!\"?\$\{" + v + r")", line)
                                  for _, t in [("", ctx.text)] + ctx.helpers
                                  for line in t.splitlines() if not line.strip().startswith("#") and line not in own)
+        assigned_elsewhere = assigned_elsewhere or any(re.search(r"\$\{" + v + r":?=", line) for line in ctx.raw if line not in own)
         if assigned_elsewhere:
             continue
         tested = re.search(r"\bcase\s+\"?\$\{" + v + r":?-\}|\[\[?\s+(-[nz]\s+)?\"?\$\{" + v + r":?-\}", block)
         if tested or not m.group(2):
-            return (f"only acts when `{v}` is set, and nothing in the port sets it (players can't set it from the menu), so it never runs. "
-                    "Drop it, or set the value the port needs directly")
-        return (f"reads `{v}` from the environment first, which players can't set from the menu, so only the default `{m.group(2)}` ever "
-                f"applies. Write `{v}={m.group(2)}` directly, or drop the line if it is a testing aid")
+            return "dead", f"nothing in the port sets `{v}`, and players can't set it from the menu"
+        return "shorter", f"players can't set `{v}` from the menu, so only the default applies: `{v}={m.group(2)}`"
     return None
 
 
 def _setup_cleanup(ctx, n, block):
-    if not re.search(r"\brm\s+-\w*r", block) and not re.search(r"^\s*for\s+\w+\s+in\b[^\n]*(setup|donor)", block, re.M):
+    if not re.search(r"\brm\s+-\w*r", block) or not re.search(r"setup|donor|patch", block):
         return None
-    if not re.search(r"setup|donor|patch", block):
-        return None
-    words = [w for w in re.findall(r"\b(setup|donor|gamedata/\.setup|patches?)\b", block)]
-    where = (ctx.patcher_line(r"\brm\s+-\w*r[^#;]*donor") or ctx.patcher_line(r"\brm\s+-\w*r[^#;]*\"\$S\"")) if words else None
+    where = ctx.patcher_line(r"\brm\s+-\w*r[^#;]*donor") or ctx.patcher_line(r"\brm\s+-\w*r[^#;]*\"\$S\"")
     if where:
-        return (f"deletes the setup's folders, which the setup itself already removes when it finishes ({where}). Drop it")
-    return "deletes files the setup leaves behind: say which install leaves them, or let the setup remove its own files"
+        return "drop", f"the setup already deletes these folders when it finishes ({where})"
+    return None
 
 
 def _migration(ctx, n, block):
     c = ctx.comment_above(n[0]).lower()
     if re.search(r"\b(older|earlier|previous|old)\s+(release|version|install|setup)|set up by an older|from an older", c):
-        return ("handles installs made by an earlier release of this port. A port that isn't in PortMaster yet has none; drop it, and add it in "
-                "an update only if a released version really installed that way")
+        return "drop", "for installs by an earlier release of the port; a port that isn't released yet has none"
     return None
 
 
@@ -318,25 +323,44 @@ def _answers(ctx, n, block):
         return None
     env = ctx.setup_env()
     if re.search(r"^\s*QUESTIONS=(''|\"\")?\s*$", env, re.M):
-        return "loads the answers to the setup's questions, but setup.env says this port asks none (`QUESTIONS=''`), so there is nothing to load. Drop it"
+        return "drop", "setup.env says the port asks no questions (`QUESTIONS=''`), so answers.env is empty"
+    envs = re.findall(r"^\s*Q_\w+_ENV=(\S*)\s*$", env, re.M)
+    if envs and all(e in ("''", '""', "") for e in envs):
+        return "drop", "every setup answer is used during the setup only (all `Q_*_ENV` are empty), so answers.env is empty"
     return None
 
 
 def _patcher_guard(ctx, n, block):
     if re.search(r"\[\[?\s+-f\s+\"?\$\{?controlfolder\}?/utils/patcher\.txt", block):
-        return "PortMaster always ships utils/patcher.txt; the Patcher template sources it without a check. Drop the test"
+        return "drop", "PortMaster always ships utils/patcher.txt; the Patcher template sources it without a test"
     return None
 
 
-EXPLAINERS = [_dead, _needed_export, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit, _env_guard,
-              _controller_default, _answers, _patcher_guard, _setup_cleanup, _migration, _knob]
+EXPLAINERS = [_dead, _needed_export, _patcher_questions, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
+              _env_guard, _controller_default, _answers, _patcher_guard, _setup_cleanup, _migration, _knob]
 
 
 def explain(ctx, first, last):
-    """Text for the block first..last (1-based, inclusive), 'NEEDED' when the block is justified, or None for no specific reason."""
+    """(group, reason) for the block first..last (1-based, inclusive); NEEDED when the block is justified, (None, None) when
+    no explainer knows it."""
     block = "\n".join(ctx.raw[first - 1:last])
     for fn in EXPLAINERS:
-        t = fn(ctx, (first, last), block)
-        if t:
-            return t
-    return None
+        r = fn(ctx, (first, last), block)
+        if r:
+            return r
+    return None, None
+
+
+def commented(ctx, n):
+    """Does a comment right above the line (or above the if/for/case that holds it) already say why it is there?"""
+    i = n - 2
+    for _ in range(3):
+        if i < 0:
+            return False
+        s = ctx.raw[i].strip()
+        if s.startswith("#"):
+            return True
+        if not re.match(r"(if|elif|for|while|case)\b", s):
+            return False
+        i -= 1
+    return False

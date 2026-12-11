@@ -1382,24 +1382,29 @@ def script_lean(port):
         extra = [(n, raw) for n, raw in extra if not ind or n != ind[0]]
         ref = f"the closest merged port, {peer['name']}: {peers.url(peer)}" if peer else "merged ports of the same kind"
         length = (f"{n_code} lines of code, where merged {k.replace('+', ' + ')} ports have a median of {med or data.SCRIPT_MEDIAN}. ") if n_code > limit else ""
-        # what each line does and what already covers it; lines the port really needs drop out of the list
+        # what each line does and what already covers it; lines the port needs drop out, and so do unknown lines a comment explains
         ctx = explain.Context(port, text, json_load(port),
                               [(rel, port.read_text(port.root / rel)) for rel, _ in _script_parts(port, s, code)[1:]])
         why = {n: explain.explain(ctx, n, n) for n, _ in extra}
-        extra = [(n, raw) for n, raw in extra if why[n] != "NEEDED"]
+        extra = [(n, raw) for n, raw in extra if why[n] != explain.NEEDED]
         if len(extra) >= data.TEMPLATE_DIFF_MIN:
+            shown = [(n, raw) for n, raw in extra if why[n][0] or not explain.commented(ctx, n)]
             blocks = []
-            for n, raw in extra:
+            for n, raw in shown:
                 if blocks and n - blocks[-1][1] <= 2 and why[n] == blocks[-1][3]:
                     blocks[-1][1] = n
                 else:
                     blocks.append([n, n, raw, why[n]])
-            known = sum(1 for b in blocks if b[3])
-            compare = f"Compare it with {templates.describe(keys)}" + (f" and with {peer['name']}, the closest merged port: {peers.url(peer)}" if peer else "")
-            yield Finding("sh.template-diff", INFO, f"{length}Nothing below is an error. {len(extra)} lines differ from the template and the closest merged port, so reviewers will ask what each one is for. "
-                          + (f"Under each block: what it does and what PortMaster, port.json or the port's own setup already does instead ({known} of {len(blocks)} blocks). " if known else "")
-                          + "Blocks with no note are not something PortMaster does: they are fine with a one-line comment naming the device that needs them.",
-                          file=f, line=extra[0][0], snippet=_explained_listing(blocks),
+            groups = [[heading, [[a_, b_, t, r[1]] for a_, b_, t, r in blocks if r[0] == g]] for g, heading in explain.GROUPS.items()]
+            groups = [g for g in groups if g[1]]
+            hidden = len(extra) - len(shown)
+            if hidden:
+                groups.append([f"{hidden} more line{'s' if hidden != 1 else ''} not in the template already {'have' if hidden != 1 else 'has'} a comment saying why", []])
+            peer_txt = f" and {peer['name']}, the closest merged port" if peer else ""
+            compare = f"Compare it with {templates.describe(keys)}" + (f" and with {peer['name']}: {peers.url(peer)}" if peer else "")
+            yield Finding("sh.template-diff", INFO, f"{length}{len(extra)} lines differ from the template{peer_txt}. None of them is an error; "
+                          "below is what each block does, grouped by what to do with it.",
+                          file=f, line=extra[0][0], listing=groups,
                           fix=f"{compare}. Keep a block when a real device needs it, with a one-line comment saying which.")
         elif length:
             yield Finding("sh.length", INFO, f"{length}It follows its template otherwise.", file=f, fix=f"Compare it with {ref} to see what can be shorter.")
@@ -2134,19 +2139,6 @@ def script_platform(port):
                               "PortMaster already has the pieces: utils/patcher.txt (progress screen, PATCH_FAIL_MSG), $controlfolder/xdelta3 for binary patches, "
                               "$controlfolder/7zzs.$DEVICE_ARCH for archives.", file=f, line=n, fix="Shrink it to what this port needs, built on those.")
                 break
-
-
-def _explained_listing(blocks, limit=16, width=70):
-    """sh.template-diff blocks [(first, last, text, why)]: each line range, then '-> why' under it when known."""
-    rows = []
-    for a, b, t, why in blocks[:limit]:
-        nums = f"{a}-{b}" if a != b else f"{a}"
-        rows.append(f"{nums:<8}{t[:width]}{'...' if len(t) > width else ''}")
-        if why:
-            rows.append(f"{'':8}-> {why}.")
-    if len(blocks) > limit:
-        rows.append(f"... and {len(blocks) - limit} more")
-    return "\n".join(rows)
 
 
 def _listing(blocks, limit=12, width=70):

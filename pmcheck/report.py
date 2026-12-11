@@ -61,6 +61,28 @@ def fix_text(fix):
     return md(fix)
 
 
+def _excerpt(code, width=44):
+    code = code.strip().replace("`", "'")
+    return code if len(code) <= width else code[:width - 3].rstrip() + "..."
+
+
+def listing_lines(listing, plain=False):
+    """Grouped blocks as short lists: a heading per group, one line per block (line number, code excerpt, reason).
+    Readable as rendered markdown and as raw text (Discord shows an attached .md mostly as text)."""
+    out = []
+    for heading, items in listing:
+        if not items:            # a note line, no blocks under it
+            out.append(f"{heading}.")
+        else:
+            out.append(f"{heading}:" if plain else f"**{heading}:**")
+        for a, b, code, reason in items:
+            where = f"Line {a}" if a == b else f"Lines {a}-{b}"
+            code_txt = _excerpt(code) if plain else f"`{_excerpt(code)}`"
+            out.append(f"- {where} {code_txt}" + (f": {reason if plain else md(reason)}." if reason else ""))
+        out.append("")
+    return out[:-1] if out and out[-1] == "" else out
+
+
 def markdown(name, findings, ai=None):
     lead = [f for f in findings if f.rule == "sh.reinvented"]
     fs = sorted((f for f in findings if f.rule != "sh.reinvented"), key=lambda f: (ORDER[f.severity], f.file, f.line))
@@ -83,6 +105,8 @@ def markdown(name, findings, ai=None):
         for f in group:   # one block per finding: header, explanation, fix, listing
             loc = f" · `{f.file}{':' + str(f.line) if f.line else ''}`" if f.file else ""
             out += [f"**{f.rule}**{loc}", md(f.message)]
+            if f.listing:
+                out += ["", *listing_lines(f.listing), ""]
             if f.snippet:
                 out += ["```", *f.snippet.splitlines(), "```"]
             if f.fix:
@@ -113,7 +137,8 @@ def github(findings, prefix=""):
     level = {ERROR: "error", WARN: "warning", INFO: "notice"}
     out = []
     for f in sorted(findings, key=lambda f: ORDER[f.severity]):
-        msg = f"{f.message}" + (f" Fix: {f.fix}" if f.fix else "") + (f"\n{f.snippet}" if f.snippet else "")
+        msg = (f"{f.message}" + (f" Fix: {f.fix}" if f.fix else "") + (f"\n{f.snippet}" if f.snippet else "")
+               + ("\n" + "\n".join(listing_lines(f.listing, plain=True)) if f.listing else ""))
         msg = msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         props = [f"title=pmcheck {f.rule}"]
         if f.file:

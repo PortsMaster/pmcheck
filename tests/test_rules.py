@@ -216,7 +216,8 @@ class Planted(unittest.TestCase):
                  'export SDL_GAMECONTROLLERCONFIG="${SDL_GAMECONTROLLERCONFIG:-$sdl_controllerconfig}"\n'
                  '[ -n "${TG_A+x}" ] || export TG_A=1\n[ -n "${TG_B+x}" ] || export TG_B=1\n'
                  'case "${TG_STICK:-}" in auto) export TG_STICK=1 ;; esac\n'
-                 '[ -f "$GAMEDIR/Game.dll.config" ] && cp -f "$GAMEDIR/Game.dll.config" "$GAMEDIR/x.config"\n')
+                 '[ -f "$GAMEDIR/Game.dll.config" ] && cp -f "$GAMEDIR/Game.dll.config" "$GAMEDIR/x.config"\n'
+                 ': "${TG_OUT:=alsa}"\n[ -n "${TG_OUT:-}" ] && export TG_OUT\n')
         with tempfile.TemporaryDirectory() as t:
             make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', extra, 1))
             (Path(t) / "testgame" / "gamedata").mkdir()
@@ -225,12 +226,30 @@ class Planted(unittest.TestCase):
                 f = next(x for x in run_all(port) if x.rule == "sh.template-diff")
             finally:
                 port.cleanup()
-        for text in ("keeps the previous run's log", "port.json's \"arch\": [\"aarch64\"]", "only runs when `hwdec` exists",
-                     "part of the `hwdec` block", "`get_controls` already", "plain `export NAME=value`", "only acts when `TG_STICK` is set"):
-            self.assertIn(text, f.snippet)
-        rows = f.snippet.splitlines()
-        game_file = next(i for i, r in enumerate(rows) if "Game.dll.config" in r)
-        self.assertFalse(game_file + 1 < len(rows) and "never runs" in rows[game_file + 1], "a game file may be the player's: not 'never runs'")
+        groups = {h.split(" (")[0]: items for h, items in f.listing}
+        reasons = {a: r for items in groups.values() for a, _, _, r in items}
+        text = "\n".join(f"{a} {r}" for a, r in reasons.items())
+        for want in ("keeps the previous log", "`\"arch\": [\"aarch64\"]`", "`hwdec` isn't in the port",
+                     "only used by the `hwdec` block", "`get_controls` already sets", "plain `export NAME=value`", "nothing in the port sets `TG_STICK`"):
+            self.assertIn(want, text)
+        self.assertIn("Never runs", groups)
+        self.assertIn("Shorter form", groups)
+        game_file = [a for items in groups.values() for a, _, code, r in items if "Game.dll.config" in code]
+        self.assertTrue(all(a not in [x[0] for x in groups["Never runs"]] for a in game_file), "a game file may be the player's: not 'never runs'")
+        self.assertNotIn("TG_OUT", text, ': "${TG_OUT:=alsa}" sets it')
+
+    def test_listing_renders_and_survives_json(self):
+        from pmcheck.findings import Finding
+        from pmcheck.report import markdown, as_json, github
+        f = Finding("sh.template-diff", "INFO", "7 lines differ.", file="Game.sh", line=3,
+                    listing=[["Never runs", [[3, 5, 'if [ -d "$GAMEDIR/x" ]; then', "`x` isn't in the port"]]], ["2 more lines have a comment", []]])
+        back = [Finding(**{k: d.get(k, {"line": 0, "listing": []}.get(k, "")) for k in ("rule", "severity", "message", "file", "line", "fix", "snippet", "listing")})
+                for d in json.loads(as_json("game", [f]))["findings"]]   # what the bot does with pmcheck's JSON
+        out = markdown("game", back)
+        self.assertIn("**Never runs:**", out)
+        self.assertIn('- Lines 3-5 `if [ -d "$GAMEDIR/x" ]; then`: `x` isn\'t in the port.', out)
+        self.assertIn("2 more lines have a comment.", out)
+        self.assertIn("Never runs:%0A- Lines 3-5", github([f]))
 
     def test_ordinary_launcher_lines_are_not_template_diff(self):
         extra = ('cd "$GAMEDIR"\nBINARY=dhewm3\nGAME=""\n$ESUDO chmod +x "$GAMEDIR/launcher" "$GAMEDIR/$BINARY"\n'

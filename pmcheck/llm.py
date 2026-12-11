@@ -136,7 +136,10 @@ def build_input(port, findings):
         tree = tree[:400] + [f"... {len(files) - 400} more files"]
     parts.append("\n".join(tree))
     parts.append("## Findings already reported by the rule checker (do not repeat or discuss these)")
-    parts.append("\n".join(f"- [{f.severity}] {f.rule} {f.file}:{f.line} {f.message}" for f in findings) or "(none)")
+    parts.append("\n".join(f"- [{f.severity}] {f.rule} {f.file}:{f.line} {f.message}"
+                            + "".join(f"\n    {h}: " + "; ".join(f"line {a}{'-' + str(b) if b != a else ''}" + (f" ({r})" if r else "") for a, b, _, r in items)
+                                      for h, items in (f.listing or []) if items)
+                            for f in findings) or "(none)")
     if port.scripts:
         from . import templates
         sh = port.read_text(port.scripts[0])
