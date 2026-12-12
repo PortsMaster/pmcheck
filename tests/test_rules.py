@@ -246,6 +246,70 @@ class Planted(unittest.TestCase):
             self.assertIn(want, text)
         self.assertIn("Fine as it is", groups)
 
+    def test_template_diff_explains_a_launcher_handoff(self):
+        # FreeDink (PR 2934): MiniFE picks the D-Mod, writes the arguments to a file, the script reads them back and starts the game
+        extra = ('FRONTEND=minife.${DEVICE_ARCH}\n'
+                 'if [ -f gamedata.tar.gz ]; then\n'
+                 '  if ! (set -o pipefail; gunzip -c gamedata.tar.gz | tar --no-same-owner -xf -); then\n    pm_finish\n    exit 1\n  fi\n'
+                 '  rm -f gamedata.tar.gz\nfi\n'
+                 'export SDL_SOUNDFONTS="$GAMEDIR/TimGM6mb.sf2"\n'
+                 'SELECTION_FILE="$GAMEDIR/.minife-selection"\n'
+                 'if "./$FRONTEND" "$SELECTION_FILE"; then\n  GAME_ARGS=()\n'
+                 "  while IFS= read -r -d '' argument; do\n    GAME_ARGS+=(\"$argument\")\n  done < \"$SELECTION_FILE\"\n"
+                 '  ./testgame.aarch64 "${GAME_ARGS[@]}"\nfi\n'
+                 'sleep 1\nsync\n')
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=GOOD_SH.replace('$GPTOKEYB2 "testgame" &\npm_platform_helper "$GAMEDIR/testgame.aarch64"\n./testgame.aarch64\n', extra, 1))
+            gd = Path(t) / "testgame"
+            for name in ("minife.aarch64", "TimGM6mb.sf2", "gamedata.tar.gz"):
+                (gd / name).write_bytes(b"x")
+            (gd / "gamedata").mkdir()   # with a gamedata folder, a missing port folder is the port's, not the player's
+            port = load(t)
+            try:
+                found = list(run_all(port))
+                from pmcheck import explain
+                ctx = explain.Context(port, port.read_text(port.scripts[0]), json.loads((gd / "port.json").read_text()))
+                shipped = explain._soundfont(ctx, (1, 1), 'export SDL_SOUNDFONTS="$GAMEDIR/TimGM6mb.sf2"')
+                missing = explain._soundfont(ctx, (1, 1), 'export SDL_SOUNDFONTS="$GAMEDIR/soundfonts/gm.sf2"')
+            finally:
+                port.cleanup()
+        self.assertEqual(shipped[0], "ok")
+        self.assertIn("the `TimGM6mb.sf2` soundfont the port ships", shipped[1])
+        self.assertEqual(missing, ("fix", "`soundfonts/gm.sf2` isn't in the port and nothing creates it, so MIDI music has no soundfont"))
+        f = next(x for x in found if x.rule == "sh.template-diff")
+        by_code = {code: (h.split(" (")[0].split(",")[0], r) for h, items in f.listing for _, _, code, r in items}
+        text = "\n".join(f"{c} | {g} | {r}" for c, (g, r) in by_code.items())
+        self.assertNotIn("FRONTEND=", text, "a variable naming a shipped file is needed")
+        self.assertNotIn("rm -f gamedata.tar.gz", text, "removing the unpacked archive is the documented pattern")
+        self.assertIn("without the subshell and `set -o pipefail`", text)
+        self.assertIn("runs the port's own launcher `minife.aarch64`, which writes the choice to `$SELECTION_FILE`; the game starts only when something was picked", text)
+        self.assertIn("reads the choice `minife.aarch64` wrote to `$SELECTION_FILE`", text)
+        self.assertIn("sh.extract-guard", {x.rule for x in found})
+
+    def test_extract_guard_only_without_a_missing_data_branch(self):
+        block = ('if [ -f "$GAMEDIR/gamedata.tar.gz" ]; then\n  gunzip -c "$GAMEDIR/gamedata.tar.gz" | tar --no-same-owner -xf -\n  rm -f "$GAMEDIR/gamedata.tar.gz"\n'
+                 '{branch}fi\n')
+        for branch, ship, want in (("", True, True), ('elif [ ! -f "$GAMEDIR/data/x" ]; then\n  exit 1\n', True, False), ("", False, False)):
+            with tempfile.TemporaryDirectory() as t:
+                make_port(t, sh=GOOD_SH.replace('cd "$GAMEDIR"\n', 'cd "$GAMEDIR"\n' + block.format(branch=branch), 1))
+                if ship:
+                    (Path(t) / "testgame" / "gamedata.tar.gz").write_bytes(b"x")
+                self.assertEqual("sh.extract-guard" in rules_of(t), want, (branch, ship))
+
+    def test_kill_name_cut_by_an_expansion(self):
+        for name in ('"${BINARY:0:15}"', '"${BINARY%%.*}"', '"${exe##*/}"'):
+            sh_ = GOOD_SH.replace('$GPTOKEYB2 "testgame" &', 'BINARY=testgamelongername.${DEVICE_ARCH}\nexe="$GAMEDIR/testgamelongername"\n$GPTOKEYB2 ' + name + ' &', 1)
+            with tempfile.TemporaryDirectory() as t:
+                make_port(t, sh=sh_)
+                port = load(t)
+                try:
+                    f = [x for x in run_all(port) if x.rule == "sh.gptokeyb-name"]
+                finally:
+                    port.cleanup()
+            self.assertEqual(len(f), 1, name)
+            self.assertNotIn("regex", f[0].message)
+            self.assertEqual(f[0].fix, '$GPTOKEYB2 "testgamelongern" &', name)
+
     def test_listing_renders_and_survives_json(self):
         from pmcheck.findings import Finding
         from pmcheck.report import markdown, as_json, github

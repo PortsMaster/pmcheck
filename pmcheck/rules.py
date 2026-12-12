@@ -1433,7 +1433,7 @@ def script_lean(port):
             yield Finding("sh.template-diff", INFO, f"{length}{len(extra)} lines differ from the template{peer_txt}. None of them is an error; "
                           "below is what each block does, grouped by what to do with it.",
                           file=f, line=extra[0][0], listing=groups,
-                          fix=f"{compare}. Keep a block when a real device needs it, with a one-line comment saying which.")
+                          fix=f"{compare}. Keep a block the port needs, with a one-line comment saying what it does.")
         elif length:
             yield Finding("sh.length", INFO, f"{length}It follows its template otherwise.", file=f, fix=f"Compare it with {ref} to see what can be shorter.")
 
@@ -2372,6 +2372,24 @@ def _script(port, s):
         lit = name.strip("\"'")
         if "$(" in lit or "`" in lit:
             continue
+        # a parameter expansion that shortens a variable (${BINARY:0:15}, ${BINARY%%.*}, ${exe##*/}): not a regex, but not written out either
+        cut = re.fullmatch(r"\$\{(\w+)(:0:\d+|%%?[^}]*|##?[^}]*)\}", lit)
+        if cut:
+            val = next((m.group(1).strip("\"'") for m in (re.match(r"\s*(?:export\s+)?" + cut.group(1) + r"=(\"[^\"]*\"|'[^']*'|\S+)", x) for _, x in code) if m), "")
+            op = cut.group(2)
+            if op.startswith(":0:"):
+                plain = re.sub(r"\.(\$\{?DEVICE_ARCH\}?|aarch64|armhf|x86_64)$", "", val)
+            elif op in ("%%.*", "%.*"):
+                plain = val.split(".")[0] if op == "%%.*" else val.rsplit(".", 1)[0]
+            elif op in ("##*/", "#*/"):
+                plain = val.rsplit("/", 1)[-1] if op == "##*/" else val.split("/", 1)[-1]
+            else:
+                plain = ""
+            plain = plain[:15] if plain and "$" not in plain else "<binary>"
+            yield Finding("sh.gptokeyb-name", WARN, f"The kill-switch name `{name}` is cut from `${cut.group(1)}` in the script. "
+                          "The template and the merged ports write the name out instead: at most 15 characters, the start of the binary's name.",
+                          file=f, line=n, fix=f'$GPTOKEYB2 "{plain}" &')
+            continue
         if re.search(r"[\^\[\]*|\\]|\$(?![{\w])|\.\*", lit):
             yield Finding("sh.gptokeyb-name", WARN, f"The kill-switch name `{name}` is a regex. gptokeyb2 hands it to `pkill`, which already matches part of the process name, "
                           "and in gptokeyb2's `-X` mode it is matched against the whole command line, where anchors like `^`/`$` never match. "
@@ -2380,6 +2398,39 @@ def _script(port, s):
     for n, l in grep(r"^\s*mkdir\s+(?:-\w+\s+)*[^|;&]*\|\|"):
         yield Finding("sh.mkdir-guard", WARN, f"`{l.strip()[:70]}` treats `mkdir` inside the port's own folder as something that can fail. The template calls `mkdir -p` on its own line.",
                       file=f, line=n, fix='mkdir -p "$GAMEDIR/conf"')
+        break
+    # if [ -f data.tar.gz ]; then <unpack>; rm data.tar.gz; fi with no branch for a missing archive and missing data
+    for i, (n, l) in enumerate(code):
+        m = re.match(r"\s*if\s+\[\[?\s+-f\s+\"?([^\s\"]+)\"?\s*\]\]?\s*;\s*then\s*$", l)
+        if not m:
+            continue
+        arc = m.group(1)
+        v = re.fullmatch(r"\$\{?(\w+)\}?", arc)
+        val = next((x.group(1).strip("\"'") for x in (re.match(r"\s*(?:export\s+)?" + v.group(1) + r"=(\"[^\"]*\"|'[^']*'|\S+)", y) for _, y in code) if x), "") if v else arc
+        if not re.search(r"\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar|zip|7z)$", val):
+            continue
+        rel = re.sub(r"^(\$\{?GAMEDIR\}?/|\./)", "", val)
+        if port.gamedir is None or "$" in rel or rel.startswith("/") or not (port.gamedir / rel).is_file():
+            continue   # only an archive the port ships; a player's archive has its own data check
+        ref = re.escape(arc) if not v else r"\$\{?" + v.group(1) + r"\b"
+        depth, branch, unpack, rm, end = 0, False, False, False, None
+        for k, (n2, l2) in enumerate(code[i:], i):
+            t = l2.split(" #")[0]
+            depth += len(re.findall(r"(?:^|[;\s])if\b", t)) - len(re.findall(r"(?:^|[;\s])fi\b", t))
+            if depth == 1 and re.match(r"\s*(elif\b|else\b)", t):
+                branch = True
+            if re.search(ref, t) and re.search(r"\b(gunzip|tar|unzip|7z\w*)\b", t):
+                unpack = True
+            if re.search(r"^\s*(\$\{?ESUDO\}?\s+)?rm\b", t) and re.search(ref, t):
+                rm = True
+            if depth <= 0:
+                end = k
+                break
+        if end is None or branch or not (unpack and rm):
+            continue
+        yield Finding("sh.extract-guard", INFO, f"The script unpacks `{rel}`, which the port ships, and deletes it afterwards, but has no branch for an install where the archive "
+                      "is gone and the unpacked files are missing too (an incomplete copy or deleted files): the script then goes on without them and shows no message.",
+                      file=f, line=n, fix=f'Add an `elif [ ! -f "<a file that is always in the data>" ]; then` branch with `pm_show_error "No game data found and {val.rsplit("/", 1)[-1]} is missing. Reinstall the port." --title "Game data missing"`, `pm_finish` and `exit 1`.')
         break
     # Old end-of-script cleanup that pm_finish does itself (gptokeyb kills are sh.kill-gptokeyb)
     tail_rx = re.compile(r"\s*($|fi\b|\}|exit\b|pm_finish\b|unset\s|printf\s|if\s+command\s+-v\s+systemctl|.*\boga_events\b|.*\b(kill|pkill|killall)\b.*gptokeyb)")

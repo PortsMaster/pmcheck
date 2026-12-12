@@ -74,7 +74,7 @@ def exempt(k, raw=""):
         return True
     if re.fullmatch(r"for \w+ in [^;]*; do", k) and "$(" not in k and not SYSTEM.search(raw or k):
         return True   # a loop over the port's own files or variables
-    if re.fullmatch(r"(elif|if) (\[\[?|!) .*; then", k) and "$(" not in k and not SYSTEM.search(raw or k):
+    if re.fullmatch(r"(elif|if) (\[\[?|!) .*; then", k) and "$(" not in k and "pipefail" not in k and not SYSTEM.search(raw or k):
         return True   # a test of the port's own files and variables; the commands inside are checked on their own lines
     return False
 

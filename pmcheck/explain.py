@@ -240,7 +240,7 @@ GROUPS = {
     "fix": "Needs a fix",
     "ask": "Needs the crew's OK",
     "ok": "Fine as it is (the port's own settings)",
-    None: "Not in the template (fine with a one-line comment saying which device needs it)",
+    None: "Not in the template, no known reason (a one-line comment saying what it does is enough)",
 }
 
 
@@ -477,7 +477,190 @@ def _runtime_copy(ctx, n, block):
     return None
 
 
-EXPLAINERS = [_dead, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
+# ---------------------------------------------------------------- the port's own files named in the script
+_ARCHIVE = r"\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar|zip|7z)"
+_UNPACK = re.compile(r"\b(gunzip|tar|unzip|7z\w*|xz|bzip2)\b")
+
+
+def _value(ctx, var):
+    """The literal value of the script's first plain `var=...` assignment, quotes stripped, or None."""
+    for line in ctx.raw:
+        m = re.match(r"\s*(?:export\s+)?" + re.escape(var) + r"=(\"[^\"]*\"|'[^']*'|[^\s;#]+)\s*(?:#.*)?$", line)
+        if m:
+            return m.group(1).strip("\"'")
+    return None
+
+
+def _port_file(ctx, value):
+    """The shipped port file a value names ("minife.${DEVICE_ARCH}", "$GAMEDIR/x.sf2"), as a path relative to the game folder, or None."""
+    if ctx.gamedir is None or not value:
+        return None
+    for arch in dict.fromkeys(ctx.arch() + ["aarch64", "armhf", "x86_64"]):
+        v = re.sub(r"\$\{?DEVICE_ARCH\}?", arch, value)
+        v = re.sub(r"^\$\{?GAMEDIR\}?/", "", v)
+        if v.startswith("./"):
+            v = v[2:]
+        if "$" in v or "*" in v or v.startswith("/") or not v:
+            continue
+        try:
+            if len(v) < 200 and (ctx.gamedir / v).is_file():
+                return v
+        except OSError:
+            continue
+    return None
+
+
+def _run_value(ctx, word):
+    """The shipped file a command word runs ("./$FRONTEND", "./minife.aarch64", "$GAMEDIR/x"), or None."""
+    w = word.strip("\"'")
+    w = re.sub(r"^\./", "", w)
+    m = re.fullmatch(r"\$\{?(\w+)\}?", w)
+    if m and m.group(1) not in ("GAMEDIR",):
+        w = _value(ctx, m.group(1)) or ""
+    return _port_file(ctx, w)
+
+
+def _statements(ctx):
+    """[(first line, last line, text)] of the script's statements, continuation lines (a trailing backslash) joined."""
+    out, i = [], 0
+    while i < len(ctx.raw):
+        j = i
+        while j < len(ctx.raw) - 1 and ctx.raw[j].rstrip().endswith("\\"):
+            j += 1
+        out.append((i + 1, j + 1, " ".join(l.rstrip().rstrip("\\") for l in ctx.raw[i:j + 1])))
+        i = j + 1
+    return out
+
+
+def _launcher_word(ctx, text):
+    """The shipped program a statement runs (after if/!/env/VAR=value/$ESUDO prefixes), or None."""
+    try:
+        import shlex
+        toks = shlex.split(text, comments=True, posix=False)
+    except ValueError:
+        return None
+    for t in toks:
+        if t in ("if", "elif", "!", "env", "then", "$ESUDO", "${ESUDO}", "exec") or re.fullmatch(r"[A-Za-z_]\w*=\S*", t):
+            continue
+        return _run_value(ctx, t)
+    return None
+
+
+def _handoffs(ctx):
+    """{variable: (first line, last line, launcher)} of a file the port's own launcher (a game, mod or language picker) writes its
+    choice to, passed as an argument or exported just before, that the script reads back afterwards."""
+    out = {}
+    reads = lambda v, lines: any(re.search(r"<\s*\"?\$\{?" + v + r"\b|\$\((?:cat|head\b[^)]*|<)\s*\"?\$\{?" + v + r"\b", l) for l in lines)
+    for a, b, text in _statements(ctx):
+        if text.strip().startswith("#"):
+            continue
+        launcher = _launcher_word(ctx, text)
+        if not launcher:
+            continue
+        cand = set(re.findall(r"\$\{?([A-Za-z_]\w*)\}?", text))
+        cand |= {m.group(1) for l in ctx.raw[max(0, a - 4):a - 1] for m in [re.match(r"\s*export\s+(\w+)=", l)] if m}
+        for v in cand - {"GAMEDIR", "BINARY", "DEVICE_ARCH", "ESUDO", "controlfolder"}:
+            val = _value(ctx, v) or ""
+            if re.match(r"\$\{?GAMEDIR\}?/", val) and not _port_file(ctx, val) and reads(v, ctx.raw[b:]):
+                out[v] = (a, b, launcher)
+    return out
+
+
+def _loop_input(ctx, n):
+    """The variable the while loop holding line n reads from (`done < "$F"`), or None."""
+    depth = 0
+    start = None
+    for i in range(n - 1, -1, -1):
+        s = ctx.raw[i].strip()
+        if re.match(r"done\b", s) and i != n - 1:
+            depth += 1
+        if re.match(r"while\b.*\bdo\s*$", s):
+            if depth == 0:
+                start = i
+                break
+            depth -= 1
+    if start is None:
+        return None
+    depth = 0
+    for j in range(start, len(ctx.raw)):
+        s = ctx.raw[j].strip()
+        if re.match(r"while\b.*\bdo\s*$", s):
+            depth += 1
+        m = re.match(r"done\b(?:\s*<\s*\"?\$\{?(\w+)\}?\"?)?", s)
+        if m:
+            depth -= 1
+            if depth == 0:
+                return m.group(1) if j + 1 >= n else None
+    return None
+
+
+def _port_file_name(ctx, n, block):
+    """NAME=minife.${DEVICE_ARCH}: a shell variable naming a file the port ships, like BINARY."""
+    m = re.fullmatch(r"\s*([A-Za-z_]\w*)=(\"[^\"]*\"|'[^']*'|[^\s;]+)\s*", block)
+    if m and _port_file(ctx, m.group(2).strip("\"'")):
+        return NEEDED
+    return None
+
+
+def _soundfont(ctx, n, block):
+    m = re.fullmatch(r"\s*export\s+SDL_SOUNDFONTS=(\"[^\"]*\"|'[^']*'|\S+)\s*", block)
+    if not m:
+        return None
+    v = m.group(1).strip("\"'")
+    shipped = _port_file(ctx, v)
+    if shipped:
+        return "ok", (f"points SDL2_mixer's MIDI music at the `{shipped}` soundfont the port ships; it plays through the CFW's SDL2_mixer "
+                      "only when that is built with FluidSynth, so check the music on each CFW")
+    rel = re.sub(r"^\$\{?GAMEDIR\}?/", "", v)
+    if rel != v and not ctx.exists(rel):
+        return "fix", f"`{rel}` isn't in the port and nothing creates it, so MIDI music has no soundfont"
+    return None
+
+
+def _archive_rm(ctx, n, block):
+    """rm -f data.tar.gz after the script unpacked it: part of the documented extraction pattern."""
+    m = re.fullmatch(r"\s*(?:\$\{?ESUDO\}?\s+)?rm\s+-\w+\s+(.+?)\s*", block)
+    if not m:
+        return None
+    names = []
+    for arg in m.group(1).split():
+        a = arg.strip("\"'")
+        v = re.fullmatch(r"\$\{?(\w+)(?:\[@\])?\}?", a)
+        if v:
+            names.append(r"\$\{?" + v.group(1) + r"\b")
+        elif re.search(_ARCHIVE + r"$", a):
+            names.append(r"(?<![\w.-])" + re.escape(a.rsplit("/", 1)[-1]) + r"(?![\w-])")
+        else:
+            return None
+    lines = [l for i, l in enumerate(ctx.raw, 1) if i != n[0] and not l.strip().startswith("#")]
+    if names and all(any(re.search(rx, l) and _UNPACK.search(l) for l in lines) for rx in names):
+        return NEEDED
+    return None
+
+
+def _pipefail_extract(ctx, n, block):
+    if re.search(r"\(\s*set\s+-o\s+pipefail\s*;\s*gunzip\s+-c\s+[^|]+\|\s*tar\b", block):
+        return "shorter", "without the subshell and `set -o pipefail`, `gunzip -c <archive> | tar --no-same-owner -xf -` reports a failed unpack the same way: `tar` fails on a broken archive too"
+    return None
+
+
+def _handoff(ctx, n, block):
+    """The port's own launcher (a D-Mod, game or language picker) writes a choice to a file the script reads and passes on."""
+    hand = _handoffs(ctx)
+    for var, (first, last, launcher) in hand.items():
+        if first <= n[0] <= last:
+            how = "; the game starts only when something was picked" if re.match(r"\s*(el)?if\b", ctx.raw[first - 1]) else ""
+            return "ok", f"runs the port's own launcher `{launcher}`, which writes the choice to `${var}`{how}"
+    var = _loop_input(ctx, n[0])
+    if var in hand:
+        return "ok", f"reads the choice `{hand[var][2]}` wrote to `${var}`"
+    for var, (first, last, launcher) in hand.items():
+        if n[0] > last and re.search(r"<\s*\"?\$\{?" + var + r"\b|\$\((?:cat|head\b[^)]*|<)\s*\"?\$\{?" + var + r"\b", block):
+            return "ok", f"reads the choice `{launcher}` wrote to `${var}`"
+    return None
+
+
+EXPLAINERS = [_dead, _port_file_name, _soundfont, _archive_rm, _pipefail_extract, _handoff, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
               _env_guard, _controller_default, _answers, _patcher_guard, _kill_gptokeyb, _patcher_env, _bg_wait, _runtime_copy, _setup_cleanup, _migration, _knob]
 
 
