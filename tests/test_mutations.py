@@ -350,6 +350,9 @@ MUTATIONS = [
     ("Steam depot command only in port.json", both(write("testgame/gamedata/PUT_GAME_FILES_HERE.txt", "Put the game here.\n"),
         lambda r: pj(r, inst="Run download_depot 837470 837472 in the Steam console and copy the folder to testgame/gamedata.")),
      "readme.inst-steps", "INFO"),
+    # found on gris (portmaster-unity): the macOS depot named, no way to download it
+    ("Steam depot named without download steps", lambda r: pj(r, inst="Put the macOS version (Steam's macOS depot, 683323) in testgame/gamedata."),
+     "readme.inst-steps", "INFO"),
     ("patchscript writes a CFW file", both(insert('export PATCHER_FILE="$GAMEDIR/tools/patchscript"\nsource "$controlfolder/utils/patcher.txt"\n'),
         write("testgame/tools/patchscript", '#!/bin/bash\necho $$ > /run/muos/idle_game_inhibit\n')), "patcher.system-write", "INFO"),
     ("patchscript writes a CFW file named in a variable", both(insert('export PATCHER_FILE="$GAMEDIR/tools/patchscript"\nsource "$controlfolder/utils/patcher.txt"\n'),

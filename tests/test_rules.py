@@ -299,6 +299,8 @@ class Planted(unittest.TestCase):
         self.assertEqual(explain._bg_wait(ctx, (2, 2), "pid=$!")[0], "shorter")
         ctx = SimpleNamespace(text='./game &\npid=$!\ntrap "kill $pid" TERM\nwait $pid\n')
         self.assertIsNone(explain._bg_wait(ctx, (2, 2), "pid=$!"))
+        ctx = SimpleNamespace(text='./game &\ngame=$!\nwhile kill -0 $game; do sleep 1; done\nwait $game\n')
+        self.assertIsNone(explain._bg_wait(ctx, (2, 2), "game=$!"))
 
     def test_runtime_shipped_in_the_port_and_unknown_runtime(self):
         os.environ["PMCHECK_OFFLINE"] = "1"

@@ -391,7 +391,12 @@ def _patcher_guard(ctx, n, block):
 def _bg_wait(ctx, n, block):
     """game & pid=$!; wait $pid with no trap using $pid: the same as starting the game in the foreground."""
     m = re.fullmatch(r"\s*(\w+)=\$!\s*", block)
-    if m and re.search(r"^\s*wait\s+\"?\$\{?" + m.group(1) + r"\b", ctx.text, re.M) and not re.search(r"\btrap\b[^\n]*\$\{?" + m.group(1) + r"\b", ctx.text):
+    if not m:
+        return None
+    ref = r"\$\{?" + m.group(1) + r"\b"
+    # any use of the pid other than `wait $pid` (kill -0 polling, kill -TERM, a trap) needs the background start
+    other = [l for l in ctx.text.splitlines() if re.search(ref, l) and not re.fullmatch(r"\s*wait\s+\"?" + ref + r"\}?\"?\s*(;.*)?", l)]
+    if re.search(r"^\s*wait\s+\"?" + ref, ctx.text, re.M) and not other:
         return "shorter", "starting the game with `&` and waiting for it at once is the same as starting it in the foreground, as the template does (no `trap` uses the process id)"
     return None
 

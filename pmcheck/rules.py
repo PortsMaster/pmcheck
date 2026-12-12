@@ -1935,6 +1935,16 @@ def data_source(port):
             yield Finding("readme.inst-steps", INFO, f"port.json's inst gives the Steam command `{dep.group(0)}`, but {', '.join(f'`{r}`' for r in lacking)} "
                           f"{'don' if len(lacking) > 1 else 'doesn'}'t. A player who reads only the README or the file in the empty data folder can't get the files the port needs.",
                           file=lacking[0], fix="Give the same download steps (depot command, where Steam saves it, what to copy) everywhere the player reads them.")
+    # a Steam depot named (e.g. the macOS one) with no way to get it: the Steam client only downloads the player's own OS
+    named = next(((rel, m) for rel, t in sources if rel not in scripts
+                  for m in [re.search(r"\bdepot\b[^\d\n]{0,20}(\d{5,8})|\b(\d{5,8})\)?\s+depot\b", t, re.I)] if m), None)
+    if named and not dep and not any(re.search(r"download_depot|DepotDownloader|steamcmd", t, re.I) for _, t in sources):
+        rel, m = named
+        yield Finding("readme.inst-steps", INFO, f"`{rel}` names Steam depot {m.group(1) or m.group(2)} but no instruction says how to get it. "
+                      "The Steam client only installs the depots for the player's own system; a depot for another one (the macOS or Windows build) "
+                      "needs the console command or DepotDownloader.",
+                      file=rel, fix="Add the steps: `steam://open/console`, `download_depot <app> <depot>`, the folder Steam saves it to "
+                      "(`steamapps/content/app_<app>/depot_<depot>`) and what to copy from it, or the DepotDownloader line.")
     rom = next(((rel, m) for rel, t in sources if rel not in scripts for m in [_ROM_WORDS.search(t)] if m), None)
     if rom and not any(_ROM_SOURCE.search(t) for _, t in sources):
         rel, m = rom
