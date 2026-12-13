@@ -6,6 +6,17 @@ A static packaging checker for PortMaster ports. It only parses files and runs `
 - **Discord bot**: `/checkport <zip, Google Drive or PR link>` and the **Check port** message app, admin roles only (rules + Gemini advisory review). Setup: `docs/bot-setup.md`.
 - **PR check**: `workflows/port_check.yaml` → copy it to `PortMaster-New/.github/workflows/`. Rules only.
 
+## Goal
+A port check the porter can trust line by line. Each check explains a line in two parts:
+- **Every line of a launch script gets a known explanation.** pmcheck says what the line does in this port (its use case) and what to do with it: never runs, can go, shorter form, needs a fix, needs the crew's OK, or fine as it is. A line that ends up under "Not in the template, no known reason" is a gap in pmcheck, not in the port.
+- **The verdict follows today's standard.** That means PortMaster's current docs and rules (the porting docs, the hard rules, `funcs.txt`) and the site templates in `pmcheck/templates/site/`. Many merged PortMaster-New scripts are older than that standard, so "a merged port does it" never makes a line fine. A rule's text cites the templates or docs, never "merged ports".
+- **A wrong note is worse than none.** Before a new explainer or rule ships:
+  - run it over every merged script, only to confirm it never says something false about a script;
+  - check that a valid variant stays clean (`tests/test_mutations.py`);
+  - add a test with the real case that showed the gap.
+- **Reviews feed the checker.** When a PR review finds a listed line with no reason, or a line pmcheck hid but should have reported (exempted or counted as standard by mistake), the fix is a new explainer in `pmcheck/explain.py` or a narrower exemption in `pmcheck/scriptnorm.py`. Examples: FreeDink (0.2.64: launcher handoff, soundfont, archive clean-up) and Hylics (0.2.65: two-build launch test, `$DEVICE_ARCH` tests, installer unpacks).
+- **Text for porters describes the script, never the person.** Every finding comes with a concrete replacement.
+
 ## Run
 ```bash
 pip install .            # Pillow; binutils + shellcheck from the OS
