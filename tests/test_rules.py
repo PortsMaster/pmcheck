@@ -286,6 +286,62 @@ class Planted(unittest.TestCase):
         self.assertIn("reads the choice `minife.aarch64` wrote to `$SELECTION_FILE`", text)
         self.assertIn("sh.extract-guard", {x.rule for x in found})
 
+    def test_template_diff_explains_a_two_build_launcher(self):
+        # Hylics (PR 2918): a launch library test picks a second mkxp-z build, an itch.io exe unpacked with a bundled 7za
+        extra = ('if [ -f "./Game_1.exe" ]; then\n  if ./tools/7za x "Game_1.exe"; then\n    rm -f "Game_1.exe"\n  fi\nfi\n'
+                 'engine="$GAMEDIR/testgame.${DEVICE_ARCH}"\nruntime="$GAMEDIR/rt"\n'
+                 'if [ "$DEVICE_ARCH" = aarch64 ] && [ -f "$runtime/new.aarch64" ]; then\n'
+                 '  if libraries=$(LD_TRACE_LOADED_OBJECTS=1 "$runtime/new.aarch64" 2>&1) &&\n     [[ "$libraries" != *"not found"* ]]; then\n'
+                 '    engine="$runtime/new.aarch64"\n    export LD_LIBRARY_PATH="$runtime/lib"\n    export RUBYLIB="$stdlib:$stdlib/aarch64-linux"\n  fi\n'
+                 '  [ "$engine" = "$runtime/new.aarch64" ] || echo "Using the original engine"\nfi\n'
+                 'if [ "$DEVICE_ARCH" != aarch64 ]; then\n  exit 1\nfi\n'
+                 '$ESUDO chmod +x "$engine"\n$GPTOKEYB "${engine##*/}" &\n"$engine"\n')
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=GOOD_SH.replace('$GPTOKEYB2 "testgame" &\npm_platform_helper "$GAMEDIR/testgame.aarch64"\n./testgame.aarch64\n', extra, 1))
+            gd = Path(t) / "testgame"
+            (gd / "rt").mkdir()
+            (gd / "rt" / "new.aarch64").write_bytes(b"x")
+            (gd / "rt" / "mkxp.json").write_text('{"rubyLoadpath": ["./rt/ruby"]}')
+            (gd / "tools").mkdir()
+            (gd / "tools" / "7za").write_bytes(b"x")
+            port = load(t)
+            try:
+                found = list(run_all(port))
+            finally:
+                port.cleanup()
+        f = next(x for x in found if x.rule == "sh.template-diff")
+        text = "\n".join(f"{code} | {h.split(' (')[0]} | {r}" for h, items in f.listing for _, _, code, r in items)
+        self.assertIn("always true: port.json's `\"arch\": [\"aarch64\"]` only offers the port on aarch64", text)
+        self.assertIn("never true", text)
+        self.assertIn("tests at launch whether a build's libraries and glibc version load", text)
+        self.assertIn("only runs for the second build the launch test picks", text)
+        self.assertIn("`testgame/rt/mkxp.json` already sets Ruby's load path", text)
+        self.assertIn("writes a fixed note to the log", text)
+        self.assertIn("unpacks `Game_1.exe`, the game files the player copies in, with a tool the port ships; PortMaster already ships 7-Zip as `\"$controlfolder/7zzs.$DEVICE_ARCH\"`", text)
+        self.assertNotIn("-tzip", text, "an itch.io .exe is a 7-Zip self-extractor, not a zip")
+        self.assertNotIn("chmod", text, "chmod +x of a shipped binary is needed")
+        self.assertNotIn('rm -f "Game_1.exe"', text, "removing the unpacked installer is needed")
+        self.assertNotIn("No known reason", text)
+        kill = next(x for x in found if x.rule == "sh.gptokeyb-name")
+        self.assertEqual(kill.fix, '$GPTOKEYB "testgame" &')
+
+    def test_arch_check_of_a_multi_arch_port_is_not_explained_away(self):
+        from pmcheck import explain
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, attr={"arch": ["aarch64", "x86_64"]})
+            port = load(t)
+            try:
+                ctx = explain.Context(port, GOOD_SH, json.loads((Path(t) / "testgame" / "port.json").read_text()))
+                self.assertEqual(explain._arch_check(ctx, (1, 1), 'if [ "$DEVICE_ARCH" = x86_64 ]; then')[0], "ok")
+                self.assertEqual(explain._installer_unpack(ctx, (1, 1), 'unzip "$GAMEDIR/gog_game_1.sh" "data/noarch/game/*"')[0], "fix")
+                self.assertEqual(explain._installer_unpack(ctx, (1, 1), '"$GAMEDIR/unzip" "$GAMEDIR/gog_game_1.sh" "data/noarch/game/*"')[0], "shorter")
+                # an echo inside a function whose output is captured is a return value, not a note
+                ctx.raw = ['pick() {', '  echo "a"', '}', 'X=$(pick)']
+                ctx.text = "\n".join(ctx.raw)
+                self.assertIsNone(explain._note_echo(ctx, (2, 2), '  echo "a"'))
+            finally:
+                port.cleanup()
+
     def test_extract_guard_only_without_a_missing_data_branch(self):
         block = ('if [ -f "$GAMEDIR/gamedata.tar.gz" ]; then\n  gunzip -c "$GAMEDIR/gamedata.tar.gz" | tar --no-same-owner -xf -\n  rm -f "$GAMEDIR/gamedata.tar.gz"\n'
                  '{branch}fi\n')

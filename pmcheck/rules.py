@@ -2385,15 +2385,20 @@ def _script(port, s):
                 plain = val.rsplit("/", 1)[-1] if op == "##*/" else val.split("/", 1)[-1]
             else:
                 plain = ""
+            arches = ((json_load(port) or {}).get("attr") or {}).get("arch") or ["aarch64"]
+            plain = re.sub(r"\$\{?DEVICE_ARCH\}?", arches[0] if isinstance(arches, list) and arches else "aarch64", plain)
+            if len(plain) > 15:
+                plain = re.sub(r"\.(aarch64|armhf|x86_64)$", "", plain)
             plain = plain[:15] if plain and "$" not in plain else "<binary>"
+            cmd = re.match(r"\s*(\$\{?GPTOKEYB2?\}?)", l).group(1)
             yield Finding("sh.gptokeyb-name", WARN, f"The kill-switch name `{name}` is cut from `${cut.group(1)}` in the script. "
-                          "The template and the merged ports write the name out instead: at most 15 characters, the start of the binary's name.",
-                          file=f, line=n, fix=f'$GPTOKEYB2 "{plain}" &')
+                          "PortMaster's templates write the name out instead: at most 15 characters, the start of the binary's name.",
+                          file=f, line=n, fix=f'{cmd} "{plain}" &')
             continue
         if re.search(r"[\^\[\]*|\\]|\$(?![{\w])|\.\*", lit):
             yield Finding("sh.gptokeyb-name", WARN, f"The kill-switch name `{name}` is a regex. gptokeyb2 hands it to `pkill`, which already matches part of the process name, "
                           "and in gptokeyb2's `-X` mode it is matched against the whole command line, where anchors like `^`/`$` never match. "
-                          "The template and the merged ports pass a plain name.",
+                          "PortMaster's templates pass a plain name.",
                           file=f, line=n, fix=f'$GPTOKEYB2 "{re.sub(r"[^A-Za-z0-9_.-]", "", lit.split("[")[0]) or "<binary>"}" &')
     for n, l in grep(r"^\s*mkdir\s+(?:-\w+\s+)*[^|;&]*\|\|"):
         yield Finding("sh.mkdir-guard", WARN, f"`{l.strip()[:70]}` treats `mkdir` inside the port's own folder as something that can fail. The template calls `mkdir -p` on its own line.",

@@ -74,9 +74,13 @@ def exempt(k, raw=""):
         return True
     if re.fullmatch(r"for \w+ in [^;]*; do", k) and "$(" not in k and not SYSTEM.search(raw or k):
         return True   # a loop over the port's own files or variables
-    if re.fullmatch(r"(elif|if) (\[\[?|!) .*; then", k) and "$(" not in k and "pipefail" not in k and not SYSTEM.search(raw or k):
+    if re.fullmatch(r"(elif|if) (\[\[?|!) .*; then", k) and "$(" not in k and "pipefail" not in k and not ARCH_TEST.search(raw or k) and not SYSTEM.search(raw or k):
         return True   # a test of the port's own files and variables; the commands inside are checked on their own lines
     return False
+
+
+# a test of $DEVICE_ARCH against a fixed architecture: explain._arch_check compares it with port.json's arch
+ARCH_TEST = re.compile(r"\$\{?DEVICE_ARCH\}?\"?\s*!?=+\s*\"?(aarch64|armhf|x86_64)\b|\b(aarch64|armhf|x86_64)\"?\s*!?=+\s*\"?\$\{?DEVICE_ARCH\b")
 
 
 SYSTEM = re.compile(r"""(?x)

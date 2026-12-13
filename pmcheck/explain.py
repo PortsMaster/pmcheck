@@ -290,6 +290,16 @@ def _arch_check(ctx, n, block):
     if not re.search(r"\buname\s+-m\b|\$\{?DEVICE_ARCH\}?\"?\s*!?=+\s*\"?(aarch64|armhf|x86_64)|(aarch64|armhf|x86_64)\"?\s*!?=+\s*\"?\$\{?DEVICE_ARCH", block):
         return None
     arch = ctx.arch()
+    t = re.search(r"\$\{?DEVICE_ARCH\}?\"?\s*(!?)=+\s*\"?(aarch64|armhf|x86_64)\b|\b(aarch64|armhf|x86_64)\"?\s*(!?)=+\s*\"?\$\{?DEVICE_ARCH\b", block)
+    if t and not re.search(r"\buname\s+-m\b", block):
+        if len(arch) > 1:
+            return "ok", f"picks this architecture's build; port.json's `\"arch\": {json.dumps(arch)}` lists several"
+        if not arch:
+            return "shorter", "set port.json's `arch` instead; PortMaster then only offers the port where it runs"
+        neg, lit = (t.group(1), t.group(2)) if t.group(2) else (t.group(4), t.group(3))
+        if (lit == arch[0]) != bool(neg):
+            return "drop", f"always true: port.json's `\"arch\": {json.dumps(arch)}` only offers the port on {arch[0]}"
+        return "dead", f"never true: port.json's `\"arch\": {json.dumps(arch)}` only offers the port on {arch[0]}"
     if arch:
         return "drop", f"port.json's `\"arch\": {json.dumps(arch)}` already keeps PortMaster from offering the port elsewhere"
     return "shorter", "set port.json's `arch` instead; PortMaster then only offers the port where it runs"
@@ -478,7 +488,7 @@ def _runtime_copy(ctx, n, block):
 
 
 # ---------------------------------------------------------------- the port's own files named in the script
-_ARCHIVE = r"\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar|zip|7z)"
+_ARCHIVE = r"\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar|zip|7z|exe)"
 _UNPACK = re.compile(r"\b(gunzip|tar|unzip|7z\w*|xz|bzip2)\b")
 
 
@@ -660,8 +670,93 @@ def _handoff(ctx, n, block):
     return None
 
 
-EXPLAINERS = [_dead, _port_file_name, _soundfont, _archive_rm, _pipefail_extract, _handoff, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
-              _env_guard, _controller_default, _answers, _patcher_guard, _kill_gptokeyb, _patcher_env, _bg_wait, _runtime_copy, _setup_cleanup, _migration, _knob]
+def _probe_block(ctx):
+    """(first, last) lines of the if-block a launch library test (LD_TRACE_LOADED_OBJECTS / ldd ... not found) opens, or None."""
+    for i, line in enumerate(ctx.raw):
+        st = ctx.statement(i + 1)
+        if not re.match(r"\s*(el)?if\b", line) or not (re.search(r"\bLD_TRACE_LOADED_OBJECTS=1\b", st) or (re.search(r"\bldd\s", st) and "not found" in st)):
+            continue
+        depth = 0
+        for j in range(i, len(ctx.raw)):
+            t = ctx.raw[j].split(" #")[0]
+            depth += len(re.findall(r"(?:^|[;\s])if\b", t)) - len(re.findall(r"(?:^|[;\s])fi\b", t))
+            if depth <= 0:
+                return i + 1, j + 1
+        return None
+    return None
+
+
+def _chmod_port_file(ctx, n, block):
+    """$ESUDO chmod +x <a shipped binary>, also through a variable: the site templates do it too (gmloader-next, box64, quixjs, Unity)."""
+    m = re.fullmatch(r"\s*(?:\$\{?ESUDO\}?\s+)?chmod\s+(?:-\w+\s+)*(?:\+x|[0-7]{3,4}|a\+x|u\+x)\s+(.+?)\s*", block)
+    if not m:
+        return None
+    for arg in m.group(1).split():
+        a = arg.strip("\"'")
+        v = re.fullmatch(r"\$\{?(\w+)\}?", a)
+        if v:
+            a = _value(ctx, v.group(1)) or ""
+        if not _port_file(ctx, a):
+            return None
+    return NEEDED
+
+
+def _engine_probe(ctx, n, block):
+    """LD_TRACE_LOADED_OBJECTS / ldd on a shipped binary to pick between two builds at launch."""
+    st = ctx.statement(n[0])
+    probe = _probe_block(ctx)
+    if not (re.search(r"\bLD_TRACE_LOADED_OBJECTS=1\b", st) or (re.search(r"\bldd\s", st) and re.search(r"not found", st))):
+        if probe and probe[0] < n[0] <= probe[1]:
+            return "drop", "only runs for the second build the launch test picks; it goes with that test"
+        return None
+    if True:
+        return "drop", ("tests at launch whether a build's libraries and glibc version load, to fall back to another build; PortMaster already filters ports "
+                        "by port.json's `min_glibc`, so one build that loads on every device needs no test")
+    return None
+
+
+def _rubylib(ctx, n, block):
+    if not re.match(r"\s*export\s+RUBYLIB=", block):
+        return None
+    cfg = next((rel for rel, t in ctx.others if rel.endswith("mkxp.json") and re.search(r'"rubyLoadpath"\s*:', t)), None)
+    if cfg:
+        return "drop", f"`{cfg}` already sets Ruby's load path with `rubyLoadpath`; keep one of the two"
+    return None
+
+
+def _note_echo(ctx, n, block):
+    """echo "fixed note" straight to the log, outside a function whose output is captured."""
+    if not re.fullmatch(r"\s*(?:\[\[?[^\]]*\]\]?\s*(?:\|\||&&)\s*)?echo\s+(\"[^\"`$]*\"|'[^']*')\s*", block):
+        return None
+    for name, (a, b) in functions(ctx.raw).items():
+        if a <= n[0] <= b and re.search(r"\$\(\s*" + re.escape(name) + r"\b|`\s*" + re.escape(name) + r"\b|\b" + re.escape(name) + r"\b[^\n]*\|", ctx.text):
+            return None
+    return "drop", "writes a fixed note to the log, a testing aid"
+
+
+def _installer_unpack(ctx, n, block):
+    """7za/unzip of a store installer the player copies in (not shipped in the port)."""
+    m = re.search(r"(?:^|\s|\b(?:if|!)\s+)(\"?[^\s\"]*(?:7za|7z|7zr|unzip)\b[^\s\"]*\"?)\s+(?:x\s+)?(?:-\S+\s+)*\"?([^\s\"]+\.(?:exe|zip|7z|sh))\"?", block)
+    if not m:
+        return None
+    tool, f = m.group(1).strip("\""), m.group(2)
+    rel = re.sub(r"^(\$\{?GAMEDIR\}?/|\./)", "", f)
+    if "$" in rel or (ctx.gamedir is not None and (ctx.gamedir / rel).exists()):
+        return None
+    name = rel.rsplit("/", 1)[-1]
+    if "controlfolder" in tool:
+        return "ok", f"unpacks `{name}`, the game files the player copies in, with PortMaster's 7-Zip"
+    seven = "`\"$controlfolder/7zzs.$DEVICE_ARCH\"`" + (" with `-tzip`" if name.endswith(".sh") else "")
+    if "/" not in tool and tool.endswith("unzip") and name.endswith((".sh", ".exe")):
+        return "fix", (f"BusyBox `unzip` (ROCKNIX and others) reads a zip only from its start, so it stops on `{name}`, an installer with the zip appended; "
+                       f"PortMaster's {seven} reads it on every CFW")
+    if "/" in tool:
+        return "shorter", f"unpacks `{name}`, the game files the player copies in, with a tool the port ships; PortMaster already ships 7-Zip as {seven}"
+    return "ok", f"unpacks `{name}`, the game files the player copies in"
+
+
+EXPLAINERS = [_dead, _port_file_name, _soundfont, _archive_rm, _pipefail_extract, _handoff, _chmod_port_file, _rubylib, _engine_probe, _installer_unpack, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
+              _env_guard, _controller_default, _answers, _patcher_guard, _kill_gptokeyb, _patcher_env, _bg_wait, _runtime_copy, _setup_cleanup, _migration, _knob, _note_echo]
 
 
 def explain(ctx, first, last):
