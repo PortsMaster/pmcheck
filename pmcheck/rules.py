@@ -146,6 +146,15 @@ def structure(port):
     if port.pr and port.layout != "pr":
         yield Finding("structure.pr-layout", ERROR, "PR layout: port.json, README.md, gameinfo.xml and the images go next to the .sh, not in the game folder.",
                       fix=f"Move them from {gd}/ up one level.")
+    if port.pr:
+        unknown = [p.name for p in port.top_files if not any(re.fullmatch(rx, p.name, re.I) for rx in data.PR_TOP_FILES)]
+        if unknown:
+            gd_name = port.gamedir.name if port.gamedir is not None else "the game folder"
+            yield Finding("structure.unknown-file", WARN, f"{', '.join(unknown)} {'sits' if len(unknown) == 1 else 'sit'} next to the .sh, where PortMaster's release build only takes "
+                          "the scripts, the game folder, port.json, README.md, gameinfo.xml, screenshot and cover. It reports \"Unknown file\" and leaves "
+                          f"{'it' if len(unknown) == 1 else 'them'} out of the zip players download.",
+                          file=unknown[0], fix=f"Move {'it' if len(unknown) == 1 else 'them'} into {gd_name}/ if players need {'it' if len(unknown) == 1 else 'them'}, otherwise delete "
+                          f"{'it' if len(unknown) == 1 else 'them'}. For source code, link the repository and the exact commit in the README and licenses/ instead of shipping an archive.")
     if not port.pr:
         extra = [p.name for p in port.top_files if p.name.lower() not in data.META_FILES]
         if extra:

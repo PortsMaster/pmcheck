@@ -75,6 +75,9 @@ RUNTIMES = json.loads((Path(__file__).parent / "runtimes.json").read_text())
 
 # Prebuilt PortMaster tools/loaders: shipping one doesn't mean the porter compiled anything.
 PREBUILT_RE = re.compile(r"^(gmloader(next|-next)?|box64|box86|love|frt_[\w.]+|westonwrap|gptokeyb2?|7zzs|xdelta3|innoextract|portmsg|mkxp-z|gamepad-picker)(\.(aarch64|armhf|x86_64))?$", re.I)
+# PortMaster-New's tools/build_release.py FILE_TYPE_RE: the only files (besides .sh scripts and folders) a port folder may hold;
+# anything else gets "Unknown file" and is left out of the release zip
+PR_TOP_FILES = (r"\.gitignore", r"readme\.md", r"screenshot\.(png|jpg)", r"cover\.(?:[a-z0-9]+\.)?(png|jpg)", r"port\.json", r"gameinfo\.xml")
 META_FILES = {"port.json", "readme.md", "gameinfo.xml", "screenshot.png", "screenshot.jpg", "cover.png", "testing_thread.txt"}
 IMAGE_MAX_BYTES = 100 * 1024
 PACKAGING_GUIDE = "https://portmaster.games/contribute/porting/packaging/"

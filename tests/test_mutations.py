@@ -539,6 +539,7 @@ PR_MUTATIONS = [
     ("PR: metadata in the game folder", lambda r: None, "structure.pr-layout", "ERROR"),
     ("PR: port.json name", lambda r: (to_pr(r), pj_at(r, _name="other.zip")), "port.json.name", "ERROR"),
     ("PR: no screenshot", lambda r: (to_pr(r), (Path(r) / "screenshot.png").unlink()), "files.missing", "ERROR"),
+    ("PR: source archive next to the .sh", lambda r: (to_pr(r), (Path(r) / "testgame-source.zip").write_bytes(b"PK")), "structure.unknown-file", "WARN"),
 ]
 
 

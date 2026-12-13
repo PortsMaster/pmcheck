@@ -342,6 +342,19 @@ class Planted(unittest.TestCase):
             finally:
                 port.cleanup()
 
+    def test_unknown_file_follows_build_release(self):
+        # PR 2931 (Moto Racer): build_release.py's "Unknown file" for anything but the scripts, folders and the metadata it knows
+        import sys
+        sys.path.insert(0, str(Path(__file__).parent))
+        from test_mutations import to_pr
+        for name, want in (("testgame-source.zip", True), ("testing_thread.txt", True), ("cover.small.png", False), ("Screenshot.JPG", False), (".gitignore", False)):
+            with tempfile.TemporaryDirectory() as t:
+                t = Path(t) / "testgame"
+                make_port(t)
+                to_pr(t)
+                (t / name).write_bytes(b"x")
+                self.assertEqual("structure.unknown-file" in rules_of(t, pr=True), want, name)
+
     def test_extract_guard_only_without_a_missing_data_branch(self):
         block = ('if [ -f "$GAMEDIR/gamedata.tar.gz" ]; then\n  gunzip -c "$GAMEDIR/gamedata.tar.gz" | tar --no-same-owner -xf -\n  rm -f "$GAMEDIR/gamedata.tar.gz"\n'
                  '{branch}fi\n')
