@@ -14,7 +14,7 @@ A port check the porter can trust line by line. Each check explains a line in tw
   - run it over every merged script, only to confirm it never says something false about a script;
   - check that a valid variant stays clean (`tests/test_mutations.py`);
   - add a test with the real case that showed the gap.
-- **Reviews feed the checker.** When a PR review finds a listed line with no reason, or a line pmcheck hid but should have reported (exempted or counted as standard by mistake), the fix is a new explainer in `pmcheck/explain.py` or a narrower exemption in `pmcheck/scriptnorm.py`. Examples: FreeDink (0.2.64: launcher handoff, soundfont, archive clean-up) Hylics (0.2.65: two-build launch test, `$DEVICE_ARCH` tests, installer unpacks) and MV PR 188 (0.2.67: a recomp launched from a binary the PR doesn't ship; the hard rules on where code comes from get their own `legal.*` checks).
+- **Reviews feed the checker.** When a PR review finds a listed line with no reason, or a line pmcheck hid but should have reported (exempted or counted as standard by mistake), the fix is a new explainer in `pmcheck/explain.py` or a narrower exemption in `pmcheck/scriptnorm.py`. Examples: FreeDink (0.2.64: launcher handoff, soundfont, archive clean-up) Hylics (0.2.65: two-build launch test, `$DEVICE_ARCH` tests, installer unpacks) and MV PR 188 (0.2.67: a recomp launched from a binary the PR doesn't ship; the hard rules on where code comes from get their own `legal.*` checks) and MV PR 193 (0.2.68: `bind_files` sources created in a `for` loop or by `cp`).
 - **Text for porters describes the script, never the person.** Every finding comes with a concrete replacement.
 
 ## Run

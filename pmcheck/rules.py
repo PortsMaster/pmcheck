@@ -2691,8 +2691,36 @@ def _script(port, s):
         for k, v in vars_.items():
             if k not in ("GAMEDIR", "HOME", "directory"):
                 before_r = re.sub(r"\$\{?" + k + r"\}?(?!\w)", v.replace("\\", "\\\\"), before_r)
+        # for f in a b; do touch "$GAMEDIR/conf/$f"; done: one line per value with the loop variable filled in
+        def _unroll(text):
+            out, lines, i = [], text.split("\n"), 0
+            while i < len(lines):
+                fm = re.match(r"\s*for\s+(\w+)\s+in\s+([^;]+?)\s*;\s*do\b(.*)$", lines[i])
+                if not fm:
+                    out.append(lines[i])
+                    i += 1
+                    continue
+                body, rest = [], fm.group(3)
+                if re.search(r"\bdone\s*$", rest):
+                    body.append(re.sub(r";?\s*done\s*$", "", rest))
+                else:
+                    body.append(rest)
+                    i += 1
+                    while i < len(lines) and not re.match(r"\s*done\b", lines[i]):
+                        body.append(lines[i])
+                        i += 1
+                for val in fm.group(2).split():
+                    val = val.strip("\"'")
+                    out += [re.sub(r"\$\{?" + fm.group(1) + r"\}?(?!\w)", val, b) for b in body]
+                out.append(lines[i] if i < len(lines) else "")
+                i += 1
+            return "\n".join(out)
+        before_r = _unroll(before_r)
         sub = r"(/[^\"\s]*)?" if verb == "mkdir" else ""   # mkdir -p of a path below the source creates it too
-        if not re.search(rf"{verb}\b[^\n]*{re.escape(src)}{sub}/?\"?(\s|$)", before_r, re.M):
+        # a file is also created by cp/mv/ln/install onto it or a redirect into it; a folder by cp -r/mv onto it
+        make = r"(touch|cp|mv|ln|install|tee)" if verb == "touch" else r"(mkdir|cp|mv)"
+        if not re.search(rf"\b{make}\b[^\n]*{re.escape(src)}{sub}/?\"?(\s|$)", before_r, re.M) and \
+                not (verb == "touch" and re.search(rf">>?\s*\"?{re.escape(src)}\"?(\s|$)", before_r, re.M)):
             yield Finding("sh.bind-source", WARN, f"bind_{m.group(1)} source {src} must exist first ({verb} it before this line), or the bind silently no-ops.",
                           file=f, line=n)
     for i, (n, l) in enumerate(code):
