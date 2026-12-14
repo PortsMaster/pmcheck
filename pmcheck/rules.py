@@ -1425,6 +1425,8 @@ def script_lean(port):
         extra = [(n, raw) for n, raw in extra if not ind or n != ind[0]]
         ref = f"the closest merged port, {peer['name']}: {peers.url(peer)}" if peer else "merged ports of the same kind"
         length = (f"{n_code} lines of code, where merged {k.replace('+', ' + ')} ports have a median of {med or data.SCRIPT_MEDIAN}. ") if n_code > limit else ""
+        # more than twice as long as a merged port of its kind: the most common reason reviewers send a script back (AGENTS.md)
+        too_long = n_code >= 2 * (med or data.SCRIPT_MEDIAN) and n_code > limit
         # what each line does and what already covers it; lines the port needs drop out, and so do unknown lines a comment explains
         ctx = explain.Context(port, text, json_load(port),
                               [(rel, port.read_text(port.root / rel)) for rel, _ in _script_parts(port, s, code)[1:]])
@@ -1445,12 +1447,36 @@ def script_lean(port):
                 groups.append([f"{hidden} more line{'s' if hidden != 1 else ''} not in the template already {'have' if hidden != 1 else 'has'} a comment saying why", []])
             peer_txt = f" and {peer['name']}, the closest merged port" if peer else ""
             compare = f"Compare it with {templates.describe(keys)}" + (f" and with {peer['name']}: {peers.url(peer)}" if peer else "")
-            yield Finding("sh.template-diff", INFO, f"{length}{len(extra)} lines differ from the template{peer_txt}. None of them is an error; "
-                          "below is what each block does, grouped by what to do with it.",
+            yield Finding("sh.template-diff", WARN if too_long else INFO,
+                          f"{length}{len(extra)} lines differ from the template{peer_txt}. "
+                          + ("At more than twice the usual length, reviewers ask about every line the template doesn't have; "
+                             if too_long else "None of them is an error; ")
+                          + "below is what each block does, grouped by what to do with it.",
                           file=f, line=extra[0][0], listing=groups,
                           fix=f"{compare}. Keep a block the port needs, with a one-line comment saying what it does.")
         elif length:
             yield Finding("sh.length", INFO, f"{length}It follows its template otherwise.", file=f, fix=f"Compare it with {ref} to see what can be shorter.")
+
+
+# what a script the launch script hands the game to does that reviewers look for in a launch script
+_RUN_SCRIPT_HIDDEN = (
+    (r"GPTOKEYB", "starts gptokeyb (so the kill-switch name rules cannot be checked)"),
+    (r"\bLD_PRELOAD=", "sets `LD_PRELOAD` for the game"),
+    (r"\bsubprocess\b|os\.system|os\.exec", "starts other processes"),
+    (r"\b(?:export\s+|unset\s+)?(?:XDG_SESSION_TYPE|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DISPLAY)(?:=|\s|$)", "changes the display session (`XDG_SESSION_TYPE`, `WAYLAND_DISPLAY` ...)"),
+    (r"\b(?:export\s+)?(?:PULSE_\w+|PIPEWIRE_\w+|ALSA_\w+)=", "sets audio server variables"),
+    (r"\bSDL_(?:VIDEO|AUDIO)DRIVER=", "forces an SDL driver"),
+    (r"\b(?:u?mount)\s", "mounts or unmounts"),
+    (r"(?:>|tee\s+)\s*\"?/sys/|\becho\b[^|]*>\s*/proc/sys", "writes to /sys or /proc"),
+)
+
+
+def _hidden_in_run_script(body):
+    code = "\n".join(l for l in body.splitlines() if not l.strip().startswith("#"))
+    out = [what for rx, what in _RUN_SCRIPT_HIDDEN if re.search(rx, code, re.M)]
+    if controlfolder_writes([(n, l) for n, l in enumerate(code.splitlines(), 1)]):
+        out.append("writes into PortMaster's own folder")
+    return out
 
 
 @check
@@ -1465,13 +1491,15 @@ def launch_indirection(port):
         total = data.PORT_FILES["indirect_launch"]["scripts"]
         hidden = []
         m = re.search(r"[^\s\"']+\.(?:py|sh)\b", line)
-        target = next((c for c in ((port.gamedir / m.group(0)), (port.root / m.group(0))) if m and c.is_file()), None) if port.gamedir is not None else None
+        target = None
+        if m and port.gamedir is not None:
+            arg = m.group(0)
+            cands = [port.gamedir / arg.removeprefix("./"), port.root / arg]
+            if "$" in arg:
+                cands.insert(0, _port_path(port, arg, _assigns([(0, l) for l in port.read_text(s).splitlines()])))
+            target = next((c for c in cands if c is not None and c.is_file()), None)
         if target is not None:
-            body = port.read_text(target)
-            for rx, what in ((r"GPTOKEYB", "starts gptokeyb (so the kill-switch name rules cannot be checked)"),
-                             (r"LD_PRELOAD", "sets `LD_PRELOAD` for the game"), (r"\bsubprocess\b|os\.system|os\.exec", "starts other processes")):
-                if re.search(rx, body):
-                    hidden.append(what)
+            hidden = _hidden_in_run_script(port.read_text(target))
         extra = (f" `{port.rel(target)}` also {', '.join(hidden[:-1]) + (' and ' if len(hidden) > 1 else '') + hidden[-1]}: that happens where the script checks do not look." if hidden else "")
         yield Finding("sh.launch-indirection", WARN, f"The script starts the game through another script (`{line[:80]}`) and then waits for it. "
                       f"None of the {total} merged launch scripts does that: they run helpers for patching or settings first, then start the engine "
@@ -2299,8 +2327,11 @@ def _listing(blocks, limit=12, width=70):
 # /opt/system/Tools/PortMaster, /opt/tools/PortMaster, $XDG_DATA_HOME/PortMaster, /roms/ports/PortMaster that exists as a folder.
 _PM_DIR = (r"(\$\{?controlfolder\}?|\$\{?XDG_DATA_HOME\}?/PortMaster|(\$\{?HOME\}?|~|/root|/home/\w+)/\.local/share/PortMaster"
            r"|/roms/ports/PortMaster|/opt/(system/Tools|tools)/PortMaster|/mnt/\w+/MUOS/PortMaster)\b")
-_PM_WRITERS = re.compile(r"(?:^|[;&|(]\s*|\bsudo\s+|\$ESUDO\s+|\bthen\s+|\bdo\s+)(mkdir|touch|ln|install|tee|rsync|rm)\b([^;&|]*)")
-_PM_COPIERS = re.compile(r"(?:^|[;&|(]\s*|\bsudo\s+|\$ESUDO\s+|\bthen\s+|\bdo\s+)(cp|mv)\b([^;&|]*)")
+_PM_WRITERS = re.compile(r"(?:^\s*|[;&|(]\s*|\bsudo\s+|\$ESUDO\s+|\bthen\s+|\bdo\s+)(mkdir|touch|ln|install|tee|rsync|rm)\b([^;&|]*)")
+_PM_COPIERS = re.compile(r"(?:^\s*|[;&|(]\s*|\bsudo\s+|\$ESUDO\s+|\bthen\s+|\bdo\s+)(cp|mv)\b([^;&|]*)")
+# bind_directories/bind_files <target> <source>, mount --bind <source> <target>: what lands on the target
+_PM_BINDS = re.compile(r"(?:^\s*|[;&|(]\s*|\bthen\s+|\bdo\s+)bind_(?:directories|files)\s+(\S+)")
+_PM_MOUNT_BIND = re.compile(r"\bmount\s+(?:-\w+\s+)*--bind\s+\S+\s+(\S+)")
 
 
 def controlfolder_writes(code):
@@ -2308,8 +2339,15 @@ def controlfolder_writes(code):
     A folder made at $XDG_DATA_HOME/PortMaster by a port makes every other port's header pick that empty folder
     ("control.txt: No such file", then GAMEDIR=//ports/<name> on the rootfs)."""
     out = []
-    for n, l in code:
-        hit = False
+    # a folder held in a variable (pm_home="$HOME/.local/share/PortMaster"; mkdir -p "$pm_home"); controlfolder itself stays as it is
+    held = {k for k, v in _assigns(code).items() if k != "controlfolder" and re.search(_PM_DIR, v)}
+    for n, orig in code:
+        hit, l = False, orig
+        for k in held:
+            l = re.sub(r"\$\{?" + k + r"\}?(?!\w)", "$controlfolder", l)
+        for m in list(_PM_BINDS.finditer(l)) + list(_PM_MOUNT_BIND.finditer(l)):
+            if re.search(_PM_DIR, m.group(1)):
+                hit = True
         for m in _PM_WRITERS.finditer(l):
             if re.search(_PM_DIR, m.group(2)):
                 hit = True
@@ -2322,7 +2360,7 @@ def controlfolder_writes(code):
         if re.search(r"\b(unzip\s[^;&|]*-d|tar\s[^;&|]*-C)\s*\"?" + _PM_DIR, l):
             hit = True
         if hit:
-            out.append((n, l.strip()))
+            out.append((n, orig.strip()))
     return out
 
 
@@ -2431,6 +2469,16 @@ def _script(port, s):
         lit = name.strip("\"'")
         if "$(" in lit or "`" in lit:
             continue
+        # a path as the name: gptokeyb2 runs `pkill -9 '<name>'` (util.c), and pkill matches the process name, which has no folders.
+        # A long plain name is fine: the gmloadernext template passes "gmloadernext.aarch64" (20 characters) in hundreds of merged ports.
+        if "-X" not in toks and re.match(r"\s*\$\{?GPTOKEYB2\}?", l) and "/" in lit and re.fullmatch(r"(?:\$\{?\w+\}?|[\w./-])+", lit):
+            short = re.sub(r".*/", "", lit)
+            if "$" not in short:
+                yield Finding("sh.gptokeyb-name", INFO, f"The kill-switch name `{name}` is a path. gptokeyb2 hands it to `pkill`, which matches the process name "
+                              "(the file name, no folders), so the path may never match and Select + Start may not close the game. "
+                              "PortMaster's templates pass the plain file name.",
+                              file=f, line=n, fix=f'$GPTOKEYB2 "{short}" &')
+                continue
         # a parameter expansion that shortens a variable (${BINARY:0:15}, ${BINARY%%.*}, ${exe##*/}): not a regex, but not written out either
         cut = re.fullmatch(r"\$\{(\w+)(:0:\d+|%%?[^}]*|##?[^}]*)\}", lit)
         if cut:
@@ -2459,6 +2507,26 @@ def _script(port, s):
                           "and in gptokeyb2's `-X` mode it is matched against the whole command line, where anchors like `^`/`$` never match. "
                           "PortMaster's templates pass a plain name.",
                           file=f, line=n, fix=f'$GPTOKEYB2 "{re.sub(r"[^A-Za-z0-9_.-]", "", lit.split("[")[0]) or "<binary>"}" &')
+    # gptokeyb started differently per firmware (a case/if on CFW_NAME): one port, one way of starting it
+    stack, gk = [], []
+    for n, l in code:
+        st = l.strip()
+        if re.match(r"(if|case)\b", st):
+            stack.append(st)
+        elif re.match(r"elif\b", st) and stack:
+            stack[-1] += " " + st
+        elif re.match(r"(fi|esac)\b", st) and stack:
+            stack.pop()
+        g = re.match(r"(?:[\w*|\"'.-]+\)\s*)?(\$\{?GPTOKEYB2?\}?\"?\s.*)", st)   # also a one-line case branch: knulli) $GPTOKEYB2 ... ;;
+        if g:
+            gk.append((n, re.sub(r"\s*;;\s*$", "", g.group(1)), any("CFW_NAME" in c for c in stack)))
+    ways = {re.sub(r"\s*[&>].*$", "", t) for _, t, _ in gk}
+    if len(ways) > 1 and any(c for _, _, c in gk):
+        yield Finding("sh.gptokeyb-cfw", WARN if len(ways) > 2 else INFO, f"The script starts gptokeyb in {len(ways)} different ways depending on `CFW_NAME` "
+                      f"({'; '.join('`' + t[:50] + '`' for _, t, _ in gk[:3])}). 5 of 1536 merged ports pick gptokeyb by firmware, none in 3 ways; "
+                      "`control.txt` and `mod_<CFW>.txt` already set `$GPTOKEYB`/`$GPTOKEYB2` and the controller mapping per device.",
+                      file=f, line=gk[0][0], fix='One line for every firmware, e.g. `$GPTOKEYB2 "<binary>" -c "$GAMEDIR/<port>.ini" &`. '
+                                                 "If one firmware really needs something else, say which device problem it fixes in the PR.")
     for n, l in grep(r"^\s*mkdir\s+(?:-\w+\s+)*[^|;&]*\|\|"):
         yield Finding("sh.mkdir-guard", WARN, f"`{l.strip()[:70]}` treats `mkdir` inside the port's own folder as something that can fail. The template calls `mkdir -p` on its own line.",
                       file=f, line=n, fix='mkdir -p "$GAMEDIR/conf"')
@@ -3001,6 +3069,86 @@ def legal_source(port):
                       "taken down, built from the decomp team's own code with their OK and credit. They go to multiverse (PortMaster-MV-New). "
                       "New, unvetted or AI-generated decomps aren't accepted. The crew checks this one.",
                       file=dec[0], fix="Link the decomp project in the README and credit its team.")
+
+
+# Steam (AGENTS.md "DRM", crew decision 2026-12): files that run without the client, or a disclosed stub that answers as a PC
+# without Steam does. Never Steamless/CEG removal, Goldberg or other emulators, ownership/DLC patches or a faked user.
+_STEAM_LIB = re.compile(r"^(?:lib)?steam_api(?:64)?\.(?:so|dll|dylib)$", re.I)
+_STEAM_EMU_FILES = re.compile(r"^(?:steam_emu\.ini|steam_interfaces\.txt|cream_api\.ini|ColdClientLoader\.ini|SmartSteamEmu\.ini|"
+                              r"(?:lib)?steamclient(?:64)?\.(?:so|dll)|steamless.*)$", re.I)
+_STEAM_EMU_BYTES = re.compile(rb"Goldberg|SmartSteamEmu|Steamless|CreamAPI|ColdClientLoader|gbe_fork")
+# tool names in a sentence about using them: "Steamless" is also what itch.io builds without Steam are called, and Goldberg a surname
+_STEAM_EMU_TEXT = re.compile(r"\b(?:(?:use|run|with|through|via|apply|applied)\s+(?:the\s+)?Steamless\b|Steamless\.(?:exe|CLI)|Goldberg(?:'s)?\s+(?:Steam\s+)?emu\w*|"
+                             r"CreamAPI|SmartSteamEmu|ColdClientLoader|gbe_fork|steam[ -]?emu(?:lator)?)\b", re.I)
+_NEGATED = re.compile(r"\b(?:not|never|no|isn't|doesn't|does not|without|nor)\b[^.\n]{0,40}$", re.I)
+_STEAM_PATCH_TEXT = re.compile(r"\b(?:remov|skip|bypass|disabl|patch|strip)\w*\b[^.\n]{0,60}\b(?:steam|ownership|licen[cs]e)\b[^.\n]{0,40}"
+                               r"\b(?:check|init\w*|exit|quit|drm|requirement)", re.I)
+_STEAM_DISCLOSED = re.compile(r"steam[^.\n]{0,80}\b(?:stub|not running|without (?:the )?steam|emulat)|(?:stub|without (?:the )?steam)[^.\n]{0,80}steam", re.I)
+
+
+@check
+def legal_steam(port):
+    if port.gamedir is None:
+        return
+    texts = _port_texts(port)
+    for p, text, _ in _script_files(port):
+        texts.append((port.rel(p), text))
+    for p in port.files():
+        rel = port.rel(p)
+        if "gamedata" in rel.lower():
+            continue
+        if p.suffix.lower() in (".md", ".txt") and p.stat().st_size < 200_000 and p.name.lower() not in ("readme.md",) and "licen" not in rel.lower():
+            texts.append((rel, port.read_text(p)))
+    emu = [port.rel(p) for p in port.files() if _STEAM_EMU_FILES.match(p.name) or "steam_settings" in port.rel(p).split("/")]
+    stubs, embedded = [], []
+    for p in port.files():
+        rel = port.rel(p)
+        if "gamedata" in rel.lower():
+            continue
+        if _STEAM_LIB.match(p.name):
+            stubs.append(rel)
+        if not is_elf(p) and p.suffix.lower() not in (".dll",):
+            continue
+        try:
+            b = p.read_bytes()
+        except OSError:
+            continue
+        if _STEAM_EMU_BYTES.search(b):
+            emu.append(f"{rel} ({_STEAM_EMU_BYTES.search(b).group(0).decode()})")
+        elif not _STEAM_LIB.match(p.name) and b"SteamAPI_RestartAppIfNecessary" in b and b"SteamAPI_Init" in b:
+            embedded.append(rel)
+    def _said(rx, text):
+        return next((m for m in rx.finditer(text) if not _NEGATED.search(text[max(0, m.start() - 60):m.start()])), None)
+    for rel, text in texts:
+        m = _said(_STEAM_EMU_TEXT, text)
+        if m:
+            emu.append(f"{rel} (\"{m.group(0)}\")")
+    if emu:
+        yield Finding("legal.steam-emulator", ERROR, f"The port uses or names Steam DRM-removal or Steam-emulator tooling: {', '.join(emu[:4])}. "
+                      "The hard rules never allow removing SteamStub/CEG (Steamless), Goldberg or any other Steam emulator, or faking ownership or a logged-in user.",
+                      file=emu[0].split(" ")[0],
+                      fix="Run the files as they are when the game starts without Steam, or use a stub that answers as a PC without Steam: init fails with "
+                          "\"Steam is not running\". If the game is sold DRM-free (e.g. GOG), point players there.")
+    for rel, text in texts:
+        m = _said(_STEAM_PATCH_TEXT, text)
+        if m:
+            yield Finding("legal.steam-patch", WARN, f"{rel} describes changing how the game handles Steam (\"{m.group(0)[:100]}\"). The hard rules allow a stub that answers "
+                          "as a PC without Steam does, but not patching the game's own ownership, subscription or DLC checks, or patching it so it no longer quits "
+                          "without Steam. The crew checks this one.",
+                          file=rel, fix="Say in the PR exactly what changes in the game and link a readable diff. If the game is also sold DRM-free (e.g. GOG), "
+                                        "support that build and name it first.")
+            break
+    disclosed = any(_STEAM_DISCLOSED.search(t) for r, t in _port_texts(port))
+    if stubs or embedded:
+        what = (f"ships its own Steam API library ({', '.join(stubs[:3])})" if stubs else
+                f"answers the game's Steam calls itself (`{embedded[0]}` has SteamAPI_Init and SteamAPI_RestartAppIfNecessary)")
+        yield Finding("legal.steam-stub", INFO if disclosed else WARN,
+                      f"The port {what}. A stub is allowed when it answers as a PC without Steam does: init fails with \"Steam is not running\", restarting through "
+                      "Steam is declined, feature calls return nothing, and no user, ownership or DLC is faked. A stub that reports Steam as running is not."
+                      + (" The README mentions it." if disclosed else " The README doesn't mention it."),
+                      file=(stubs or embedded)[0],
+                      fix="Say in the README that the port answers Steam's calls as a PC without Steam, and ship or link the stub's source. "
+                          "If the game is also sold DRM-free (e.g. GOG), name that store first.")
 
 
 def _resolve(port, path):
