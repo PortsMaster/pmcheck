@@ -259,6 +259,12 @@ def required_files(port):
             yield Finding("licenses.missing", ERROR, "No licenses/ folder inside the game folder.")
         elif not any(f.is_file() for f in lic[0].rglob("*")):
             yield Finding("licenses.empty", ERROR, f"{port.rel(lic[0])}/ is empty.")
+        if lic:
+            subs = sorted(d.name for d in lic[0].iterdir() if d.is_dir())
+            if subs:
+                yield Finding("licenses.folder", WARN, f"{port.rel(lic[0])}/ has subfolders ({', '.join(subs[:5])}{', ...' if len(subs) > 5 else ''}). "
+                              "PortMaster uses one flat licenses/ folder with one file per bundled component.",
+                              file=port.rel(lic[0]), fix="Move each file up into licenses/, named after its component, e.g. licenses/LICENSE-" + subs[0] + ".txt")
 
 
 # ---------------------------------------------------------------- port.json
@@ -1561,6 +1567,53 @@ def _script_files(port):
     return out
 
 
+def _sysfs_write(code):
+    """The first line that writes to /sys (directly or through a variable holding a /sys path), and whether it's CPU governor code."""
+    sysvars = {m.group(1) for _, l in code for m in [re.match(r"(?:export\s+|readonly\s+)?(\w+)=[\"']?/sys/", l.strip())] if m}
+    wr = next(((n, l) for n, l in code
+               if re.search(r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[\"']?(?:/sys/" + ("".join(f"|\\$\\{{?{v}\\}}?" for v in sorted(sysvars))) + r")", l)), None)
+    gov = bool(wr) and bool(re.search(r"cpufreq|devfreq|governor|scaling_|cpu\d*/online", wr[1] + " ".join(sysvars)) or any("cpufreq" in l or "governor" in l for _, l in code))
+    return wr, gov
+
+
+SHADER_CACHE_RE = re.compile(r"(^|/)(mesa_shader_cache(_db)?|mesa_shader_cache_sf|gl_prog|\.cache/mesa[^/]*)/", re.I)
+
+
+@check
+def shader_cache(port):
+    """structure.shader-cache: a GPU driver's shader cache (Mesa's, GL program binaries) built on the porter's device."""
+    folders = {}
+    for p in port.files():
+        r = port.rel(p)
+        m = SHADER_CACHE_RE.search(r)
+        if m:
+            d = r[:m.end()].rstrip("/")
+            folders[d] = folders.get(d, 0) + 1
+    if folders:
+        names = ", ".join(f"{d}/ ({n} files)" for d, n in sorted(folders.items()))
+        yield Finding("structure.shader-cache", WARN, f"{names}: a shader cache built on the porter's device. It only matches the GPU driver and version that "
+                      "wrote it; on other devices it is ignored or rebuilt, so it only adds files and size.",
+                      file=min(folders), fix="Leave the cache out of the package; the driver builds its own on first launch.")
+
+
+@check
+def other_scripts(port):
+    """sh.sysfs-write for the other .sh files in the package (tools, benchmarks): a player can run them from the ports folder too."""
+    covered = set()
+    for s in port.scripts:
+        covered.update(port.root / rel for rel, _ in _script_parts(port, s))
+    covered.update(p for p, _, _ in _script_files(port))
+    for p in port.files():
+        if p.suffix != ".sh" or p in covered or p in port.scripts:
+            continue
+        code = _code_lines(port.read_text(p))
+        wr, gov = _sysfs_write(code)
+        if wr:
+            yield Finding("sh.sysfs-write", WARN, f"{port.rel(p)} writes to /sys (`{wr[1].strip()[:70]}`, line {wr[0]})" + (" to change the CPU governor or frequency" if gov else "") + ". "
+                          "Merged ports don't ship scripts that do this. It overrides what the CFW or the player set, and when the script is killed the device can stay in the changed state.",
+                          file=port.rel(p), line=wr[0], fix=f"Leave {p.name} out of the package (a development tool), or drop the write.")
+
+
 @check
 def rm_variable(port):
     """rm -rf "$DIR"/* where DIR is not known to hold a path: 1 of 1428 merged scripts (Wargus) has one, tools/build_port_files.py."""
@@ -1678,11 +1731,8 @@ def script_hygiene(port):
                 yield Finding("sh.signal-handling", WARN, f"The script handles TERM/INT itself and forwards them to a child (`{tr[1].strip()[:70]}`, line {tr[0]}). None of the merged scripts does: "
                               "gptokeyb2 stops the game with its hotkey, and `pm_finish` cleans up afterwards. Own signal code has to be right on every shell the CFWs ship.",
                               file=f, line=tr[0], fix="Start the game in the foreground as the template does and let gptokeyb2 and `pm_finish` end it.")
-            sysvars = {m.group(1) for _, l in code for m in [re.match(r"(?:export\s+|readonly\s+)?(\w+)=[\"']?/sys/", l.strip())] if m}
-            wr = next(((n, l) for n, l in code
-                       if re.search(r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[\"']?(?:/sys/" + ("".join(f"|\\$\\{{?{v}\\}}?" for v in sorted(sysvars))) + r")", l)), None)
+            wr, gov = _sysfs_write(code)
             if wr:
-                gov = bool(re.search(r"cpufreq|devfreq|governor|scaling_|cpu\d*/online", wr[1] + " ".join(sysvars)) or any("cpufreq" in l or "governor" in l for _, l in code))
                 yield Finding("sh.sysfs-write", WARN, f"The script writes to /sys (`{wr[1].strip()[:70]}`, line {wr[0]})" + (" to change the CPU governor or frequency" if gov else "") + ". "
                               "None of the 1428 merged launch scripts writes there. It overrides what the CFW or the player set, "
                               "only works where the port may write to /sys, and when the game crashes or is killed the device can stay in the changed state."
@@ -2795,6 +2845,134 @@ def _script(port, s):
             if "[controls" in t and p.name not in body:
                 yield Finding("ini.unused", WARN, f"{port.rel(p)} looks like a gptokeyb2 config, but gptokeyb2 is launched without -c and nothing else uses it.",
                               file=port.rel(p))
+
+
+ARCHIVE_RE = re.compile(r"\.(zip|7z|rar|tar|tgz|gz|xz|bz2|zst|squashfs|xdelta|bps|ips|apk|pck|part\.?\d+)$", re.I)
+PROGRAM_NAME = re.compile(r"^[^.]+(\.(aarch64|armhf|x86_64|arm64|bin|elf|AppImage|\$\{?DEVICE_ARCH\}?))?$")
+
+
+@check
+def launch_target(port):
+    """sh.missing-binary: the program the script starts (pm_platform_helper's argument, or a command run from the port
+    folder) is not in the package and nothing in the port creates it."""
+    if port.gamedir is None:
+        return
+    pj = json_load(port)
+    arches = (pj.get("attr", {}).get("arch") if isinstance(pj, dict) else None) or ["aarch64"]
+    arches = [a for a in arches if isinstance(a, str)] or ["aarch64"]
+    names = {p.name for p in port.files()}
+    if any(ARCHIVE_RE.search(n) for n in names):
+        return   # the program may come out of an archive, a patch or a runtime
+    if any("PATCHER_FILE" in port.read_text(s) for s in port.scripts):
+        return   # PortMaster's Patcher runs first and may build the program on the device (Dead Cells' recompile)
+    extra = "\n".join(port.read_text(p) for p in port.files()
+                      if (p.suffix in (".py", ".sh", ".bash", ".txt") and "patch" in p.name.lower()) or p.name.startswith("patchscript"))
+    for s in port.scripts:
+        f = port.rel(s)
+        code = [(n, l) for n, l in enumerate(port.read_text(s).splitlines(), 1) if l.strip() and not l.strip().startswith("#")]
+        assigns = _assigns(code)
+        cd_gd = any(re.match(r"\s*cd\s+\"?\$\{?GAMEDIR\}?/?\"?\s*(;|&&|\|\||$)", l) for _, l in code)
+        if any(re.search(r"\bmount\b", l) for _, l in code):
+            continue   # a squashfs runtime or the game data is mounted into the port folder
+        ph = next((n for n, l in code if re.search(r"\bpm_platform_helper\b", l)), None)
+        cands = []
+        for n, l in code:
+            if ph is None or n < ph:
+                continue   # only what starts the game: pm_platform_helper and the commands after it
+            m = re.search(r"\bpm_platform_helper\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)", l)
+            if not m:   # a command started from the port folder: "$GAMEDIR/x" / ./x, after env prefixes, $ESUDO, exec, $TASKSET
+                m = re.match(r"\s*(?:\w+=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)*(?:(?:\$ESUDO|\$\{ESUDO\}|exec|\$TASKSET|\$\{TASKSET\}|nice(?:\s+-n\s*-?\d+)?)\s+)*"
+                             r"(\"\$\{?GAMEDIR\}?/[^\"\s;()]+\"|\$\{?GAMEDIR\}?/[^\s\";&|()]+|\"?\./[^\s\";&|()]+\"?)(?=\s|;|&|\||$)", l)
+            if m:
+                cands.append((n, m.group(1).strip("\"'")))
+        for n, arg in cands:
+            for _ in range(3):
+                arg = re.sub(r"\$\{?(\w+)\}?", lambda v: assigns.get(v.group(1), v.group(0)) if v.group(1) not in ("GAMEDIR", "directory", "DEVICE_ARCH") else v.group(0), arg)
+            if re.search(r"\$\{?(?!GAMEDIR\b|directory\b|DEVICE_ARCH\b)\w", arg) or "*" in arg or "`" in arg:
+                continue
+            if arg.startswith("./"):
+                if not cd_gd:
+                    continue
+                arg = "$GAMEDIR/" + arg[2:]
+            if not re.match(r"(\$\{?GAMEDIR\}?|/?\$\{?directory\}?/ports)/", arg) or re.search(r"[\s{}:;()<>]", arg.split("/", 1)[1]):
+                continue
+            last = arg.rsplit("/", 1)[-1]
+            if not PROGRAM_NAME.match(last):
+                continue   # data or marker files (.txt, .shaders_ready), not a program
+            paths = [_resolve(port, re.sub(r"\$\{?DEVICE_ARCH\}?", a, arg)) for a in arches]
+            if not paths or any(p is None or p.exists() or not p.parent.is_dir() for p in paths):
+                continue   # a folder the package doesn't ship (player data, a mounted runtime) holds it
+            if any(re.search(r"PUT_|README|INSTRUCTIONS|PLACE", x.name, re.I) for x in paths[0].parent.iterdir() if x.is_file()) and paths[0].parent != port.gamedir:
+                continue   # the player's own files go in that folder
+            base = paths[0].name
+            stem = re.sub(r"\.(aarch64|armhf|x86_64|\$\{?DEVICE_ARCH\}?)$", "", last)
+            if base in names or stem in names or any(re.fullmatch(re.escape(stem) + r"\.(aarch64|armhf|x86_64|arm64)", x) for x in names):
+                continue
+            # created, copied, unpacked or chosen elsewhere in the script or a patchscript
+            others = [l for k, l in code if k != n and not re.search(r"\bpm_platform_helper\b|GPTOKEYB|\bchmod\b", l)
+                      and not re.match(r"\s*(?:export\s+)?\w+=", l)
+                      and not re.match(r"\s*(?:\w+=\S+\s+)*(?:\$ESUDO\s+|exec\s+)?\"?(?:\$\{?GAMEDIR\}?/|\./)", l)]
+            word = re.compile(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])")
+            holders = {k for k, v in assigns.items() if word.search(v) and "ports/" not in v and k not in ("GAMEDIR", "directory")}
+            makes = re.compile(r"\b(cp|mv|ln|install|tar|unzip|gunzip|7z\w*|xdelta3?|patch|curl|wget|dd|cat|cc|gcc|make|cmake|python3?|bash|sh)\b|>")
+            if any(makes.search(l) and (word.search(l) or any(re.search(r"\$\{?" + h + r"\b", l) for h in holders)) for l in others) or word.search(extra):
+                continue
+            yield Finding("sh.missing-binary", ERROR,
+                          f"The script starts {port.rel(paths[0])}, but the package has no such file and nothing in the port creates it, so the port can't start. "
+                          "If the binary was left out on purpose (too large for the repo, or built from a game's own code), say so in the PR: "
+                          "a static recompilation must be translated from the player's own copy, on the device or on their computer with steps in the README, "
+                          "never shipped prebuilt.",
+                          file=f, line=n, fix=f"Ship {port.rel(paths[0])}, or fix the name the script starts.")
+            break
+
+
+RECOMP_RE = re.compile(r"\b(?:static(?:ally)?[ -])?re-?compil(?:ation|ed|er)\b|\brecomp\b", re.I)
+DECOMP_RE = re.compile(r"\bdecompil(?:ation|ed|er)\b|\bdecomp\b", re.I)
+# a recomp translated on the device: the recompiler's config or patch, a Patcher run, an xdelta
+ON_DEVICE_RE = re.compile(r"\.(toml|patch|xdelta|bps)$|^patchscript", re.I)
+
+
+def _port_texts(port):
+    """README.md, port.json's desc/inst and gameinfo.xml's desc: what the port says about itself."""
+    out = []
+    r = port.meta_file("README.md") if port.meta else None
+    if r:
+        out.append(("README.md", port.read_text(r)))
+    pj = json_load(port)
+    if isinstance(pj, dict):
+        a = pj.get("attr") or {}
+        out.append(("port.json", " ".join(str(a.get(k) or "") for k in ("desc", "desc_md", "inst", "inst_md"))))
+    g = port.meta_file("gameinfo.xml") if port.meta else None
+    if g:
+        out.append(("gameinfo.xml", " ".join(re.findall(r"<desc>(.*?)</desc>", port.read_text(g), re.S))))
+    return out
+
+
+@check
+def legal_source(port):
+    """legal.recomp / legal.decomp: the hard rules on where a port's code comes from (AGENTS.md, "What may be ported")."""
+    texts = _port_texts(port)
+    rec = next(((f, m.group(0)) for f, t in texts for m in [RECOMP_RE.search(t)] if m), None)
+    dec = next(((f, m.group(0)) for f, t in texts for m in [DECOMP_RE.search(t)] if m), None)
+    body = "\n".join(port.read_text(s) for s in port.scripts)
+    if rec:
+        # patches/ holds the build's source patches (the README's Compile section), not a translation step
+        on_device = any(ON_DEVICE_RE.search(p.name) and "patches" not in Path(port.rel(p)).parts[:-1] for p in port.files()) or "PATCHER_FILE" in body
+        if not on_device:
+            yield Finding("legal.recomp", WARN,
+                          f"{rec[0]} calls this port a static recompilation (\"{rec[1]}\"), and nothing in the package translates the game on the device. "
+                          "PortMaster accepts a recomp only when the player's own copy is translated, on the device or, if that isn't possible, on the player's "
+                          "computer with clear steps in the README. A prebuilt recompiled binary contains the game's translated code, so it can't ship, unless "
+                          "the game itself may be redistributed (freeware, shareware, open source). AI-generated recomps aren't accepted. The crew checks this one.",
+                          file=rec[0],
+                          fix="Translate the player's copy on first launch (the recompiler's config or patch plus PortMaster's Patcher), "
+                              "or say in the PR why the binary may ship.")
+    if dec:
+        yield Finding("legal.decomp", INFO,
+                      f"{dec[0]} mentions a decompilation (\"{dec[1]}\"). PortMaster takes only vetted decomps: public for years, known authors, never "
+                      "taken down, built from the decomp team's own code with their OK and credit. They go to multiverse (PortMaster-MV-New). "
+                      "New, unvetted or AI-generated decomps aren't accepted. The crew checks this one.",
+                      file=dec[0], fix="Link the decomp project in the README and credit its team.")
 
 
 def _resolve(port, path):

@@ -230,6 +230,13 @@ MUTATIONS = [
     ("empty licenses folder", lambda r: (gd(r) / "licenses" / "LICENSE.testgame").unlink(), "licenses.empty", "ERROR"),
     ("lib without licence", lambda r: lib(r, "libfoo.so.1", licence=False), "licenses.component", "WARN"),
     ("loose licence files", both(lambda r: shutil.rmtree(gd(r) / "licenses"), write("testgame/LICENSE.txt", "MIT")), "licenses.folder", "WARN"),
+    ("licence subfolder", both(lambda r: (gd(r) / "licenses" / "LICENSE.testgame").unlink(), write("testgame/licenses/MIT/LICENSE.txt", "MIT")), "licenses.folder", "WARN"),
+    # where the code comes from (PR 188: a recomp whose binary isn't shipped)
+    ("game binary missing", lambda r: (gd(r) / "testgame.aarch64").unlink(), "sh.missing-binary", "ERROR"),
+    ("recomp without a translation step", write("testgame/README.md", README.replace("Thanks.", "Thanks. A static recompilation of the original game.")), "legal.recomp", "WARN"),
+    ("decomp mentioned", write("testgame/README.md", README.replace("Thanks.", "Thanks to the decomp team.")), "legal.decomp", "INFO"),
+    ("benchmark script writes the governor", write("testgame/bench.sh", "#!/bin/bash\necho performance > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor\n"), "sh.sysfs-write", "WARN"),
+    ("Mesa shader cache shipped", write("testgame/cache/mesa_shader_cache_db/part0/mesa_cache.db", b"x"), "structure.shader-cache", "WARN"),
     # libraries
     ("bundled SDL2", lambda r: lib(r, "libSDL2-2.0.so.0"), "libs.banned", "ERROR"),
     ("libGL outside gl4es", lambda r: lib(r, "libGL.so.1"), "libs.banned", "ERROR"),
@@ -364,6 +371,13 @@ MUTATIONS = [
 
 # (name, change): valid ways of writing a port; must add no ERROR or WARN
 VALID = [
+    ("binary copied into place by the script", both(lambda r: (gd(r) / "testgame.aarch64").rename(gd(r) / "testgame-sdl.aarch64"),
+                                                    insert('[ -f testgame.aarch64 ] || cp testgame-sdl.aarch64 testgame.aarch64\n'))),
+    ("binary named without the arch, shipped with it", lambda r: sh(r, lambda s: s.replace('pm_platform_helper "$GAMEDIR/testgame.aarch64"', 'pm_platform_helper "$GAMEDIR/testgame"'))),
+    ("recomp translated on the device", both(write("testgame/README.md", README.replace("Thanks.", "Thanks. A static recompilation, built from your own copy.")),
+                                             write("testgame/game.toml", "[input]\n"))),
+    ("recomp build patches in patches/ plus an on-device patch", both(write("testgame/README.md", README.replace("Thanks.", "Thanks. Static recompilation.")),
+                                                                     write("testgame/patches/build.patch", "--- a\n"), write("testgame/game.patch", "--- a\n"))),
     ("glibc tested with CFW_GLIBC", insert('[ "${CFW_GLIBC:-0}" -ge 238 ] 2>/dev/null || BINARY=old\n')),
     ("32-bit EGL library chosen only when none is set", insert('if [ -z "$SDL_VIDEO_EGL_DRIVER" ] && [ -e /usr/lib32/libEGL.so.1 ]; then\n  export SDL_VIDEO_EGL_DRIVER=/usr/lib32/libEGL.so.1\nfi\n')),
     ("a build for older glibc next to the normal one", both(lambda r: shutil.copy(FIX / "libglibc217.so.1", gd(r) / "testgame-glibc2.28.aarch64"), lambda r: pj(r, min_glibc=""))),
@@ -493,7 +507,7 @@ VALID = [
     ("runtime port with empty arch", lambda r: (pj(r, arch=[], runtime=["weston_pkg_0.2"]), insert('weston_runtime="weston_pkg_0.2"\n')(r))),
     ("licences spelling", lambda r: (gd(r) / "licenses").rename(gd(r) / "licences")),
     ("debian copyright licence", lambda r: (lib(r, "libfoo.so.1", licence=False),
-                                            write("testgame/licenses/debian/libfoo1.copyright", "MIT")(r))),
+                                            write("testgame/licenses/libfoo1.copyright", "MIT")(r))),
     ("SDL3 shim driver forwarding", insert('GAME_SDL_VIDEODRIVER=""\nif [ -n "$SDL_VIDEODRIVER" ]; then\n  export SDL3SHIM_SDL2_VIDEODRIVER="$SDL_VIDEODRIVER"\n  GAME_SDL_VIDEODRIVER=sdl2\nfi\n'
                                            'SDL_VIDEODRIVER="$GAME_SDL_VIDEODRIVER" ./testgame.aarch64 --version\n')),
     ("lib loaded by its unversioned name", lambda r: (lib(r, "libfoo.so", fixture="libfoo.so.1"), write("testgame/game.config", '<dllmap dll="foo" target="libfoo.so"/>')(r))),
@@ -898,7 +912,7 @@ class Templates(unittest.TestCase):
                 make_port(t)
                 body = templates.text_of(key).replace("portfolder", "testgame").replace("portexecutable", "testgame")
                 (Path(t) / "Test Game.sh").write_text(body)
-                bad = [f"{f.rule} {f.line} {f.message[:80]}" for f in findings(t) if f.severity in ("ERROR", "WARN") and f.rule.startswith("sh.") and f.rule != "sh.gptk-missing"]   # the example .ini is the port's own
+                bad = [f"{f.rule} {f.line} {f.message[:80]}" for f in findings(t) if f.severity in ("ERROR", "WARN") and f.rule.startswith("sh.") and f.rule not in ("sh.gptk-missing", "sh.missing-binary")]   # the example .ini and the runtime binaries are the port's own
                 self.assertEqual(bad, [], key)
 
 
@@ -957,6 +971,28 @@ class SoTokens(unittest.TestCase):
         blob = (b"\x00libfoo.so.1\x00xx libbar-2.0.so\x00.so\x00libc++.so.6\x00also.something\x00libz.so.1.2.13 "
                 b"libx.so.2.so\x00notaso.sox\x00" + bytes(range(256)) * 50 + b"libend.so")
         self.assertEqual(so_tokens(blob), set(rx.findall(blob)))
+
+
+class PR188Recomp(unittest.TestCase):
+    """MV PR 188 (The SpongeBob SquarePants Movie): a recomp launched from a binary the PR doesn't ship, an R36S
+    benchmark script that sets the CPU governor, a device's shader cache and a licenses/MIT/ subfolder. pmcheck 0.2.66 found none of them."""
+    def test_all_four_are_reported(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t) / "testgame"
+            make_port(t)
+            (gd(t) / "testgame.aarch64").unlink()
+            (gd(t) / "README.md").write_text(README.replace("Thanks.", "Static recompilation base and reference work: someone/game-recomp"))
+            (gd(t) / "bench.sh").write_text('#!/bin/bash\nGOV_PATH="/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"\necho performance > "$GOV_PATH"\n')
+            for d in ("gl_prog", "mesa_shader_cache_db"):
+                (gd(t) / "cache" / d).mkdir(parents=True)
+                (gd(t) / "cache" / d / "0.bin").write_bytes(b"x")
+            (gd(t) / "licenses" / "LICENSE.testgame").unlink()
+            (gd(t) / "licenses" / "MIT").mkdir()
+            (gd(t) / "licenses" / "MIT" / "LICENSE.txt").write_text("MIT")
+            got = {(f.rule, f.severity) for f in findings(t)}
+        for want in [("sh.missing-binary", "ERROR"), ("legal.recomp", "WARN"), ("sh.sysfs-write", "WARN"),
+                     ("structure.shader-cache", "WARN"), ("licenses.folder", "WARN")]:
+            self.assertIn(want, got)
 
 
 class ValidVariants(unittest.TestCase):
