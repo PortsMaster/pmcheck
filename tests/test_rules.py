@@ -696,6 +696,15 @@ class Reviews0271(unittest.TestCase):
             make_port(t)
             self.assertNotIn("legal.upstream", {x.rule for x in self.found(t, readme)}, "AI files alone are no decomp")
 
+    def test_nintendo_fan_game(self):
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, attr={"title": "Pokemon Uranium", "desc": "A fan made RPG with 150 original Pokemon."})
+            self.assertIn("legal.fangame", {x.rule for x in self.found(t)})
+        for desc in ("A Metroid-like platformer.", "A fan game of Sonic the Hedgehog."):
+            with tempfile.TemporaryDirectory() as t:
+                make_port(t, attr={"title": "Something", "desc": desc})
+                self.assertNotIn("legal.fangame", {x.rule for x in self.found(t)}, desc)
+
     def test_drive_folder_listing(self):
         from pmcheck import drive
         page = ('<div class="flip-entry"><a href="https://drive.google.com/file/d/1EPO4atkc9Z8jPpnLDH_ac3SPKu-nUxHZ/view?usp=drive_web" target="_blank">'

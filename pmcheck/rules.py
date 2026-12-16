@@ -3220,6 +3220,30 @@ def legal_upstream(port):
                       file="README.md", fix="Say in the PR where the code comes from and how long the project has been public; the crew decides main, MV or neither.")
 
 
+# Nintendo's brands: their fan games (Pokémon Reborn, Rejuvenation, Uranium, Pokéwilds) go to Multiverse. Fan games of other brands
+# (Sonic, Mega Man, Castlevania, Touhou) are merged on main, so they aren't named here.
+_NINTENDO_IP = re.compile(r"\bpok[eé](?:mon)?\b|pok[eé]mon|\bmario\b|\bzelda\b|\bmetroid\b|\bkirby\b|donkey kong|smash bros|fire emblem|animal crossing|splatoon", re.I)
+_FAN_GAME = re.compile(r"\bfan[- ]?(?:made|game)\b|\bfangame\b", re.I)
+
+
+@check
+def legal_fangame(port):
+    """legal.fangame: a fan game on a Nintendo brand (in its title, or named in a description that calls it a fan game)."""
+    pj = json_load(port)
+    a = (pj.get("attr") or {}) if isinstance(pj, dict) else {}
+    title, desc = str(a.get("title") or ""), " ".join(str(a.get(k) or "") for k in ("desc", "desc_md"))
+    # in the description: one sentence that calls the game a fan game and names the brand, not one about what inspired it
+    said = next((m for s in re.split(r"(?<=[.!?])\s+", desc) if _FAN_GAME.search(s) and not re.search(r"inspir|\blike\b|\bstyle\b", s, re.I)
+                 for m in [_NINTENDO_IP.search(s)] if m), None)
+    m = _NINTENDO_IP.search(title) or said
+    if not m:
+        return
+    yield Finding("legal.fangame", WARN, f"A fan game on Nintendo's \"{m.group(0)}\" brand. Fan games of Nintendo's series go to PortMaster Multiverse "
+                  "(PortMaster-MV-New), where Pokémon Reborn, Rejuvenation and Pokéwilds are, and the crew decides on each one; they aren't taken on main.",
+                  file=port.rel(json_load_path(port)) if json_load_path(port) else "port.json",
+                  fix="Open the pull request on PortsMaster-MV/PortMaster-MV-New, and say in it where the game is distributed today.")
+
+
 @check
 def legal_shipped_data(port):
     """legal.shipped-data: the port says the game comes from the player's own copy, nothing in it reads the player's files, and it ships
