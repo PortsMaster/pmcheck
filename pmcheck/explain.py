@@ -433,8 +433,6 @@ GROUPS = {
     "shorter": "Shorter form",
     "fix": "Needs a fix",
     "ask": "Needs the crew's OK",
-    "ok": "Fine as it is (the port's own settings)",
-    "gen": "Fine as it is (from the generator that wrote the script; a one-line comment above each block helps reviewers)",
     None: "Not in the template, no known reason (a one-line comment saying what it does is enough)",
 }
 
@@ -489,17 +487,14 @@ def _learn_section(ctx, n, block):
 
 
 def _generator(ctx, n, block):
-    """A line of the launcher a generator wrote (templates/gen/): its section's note."""
+    """A line of the launcher a generator wrote (templates/gen/), that no line rule before this one faults: needed, so not listed.
+    The generator's note (gen_note) says what it does, for reviewers reading the source."""
     if not ctx.gen:
         return None
-    who = GEN_NAMES.get(ctx.gen, ctx.gen)
-    notes = gen_notes(ctx.gen)
-    learn = gen_note_for(ctx.gen, "learn.stamp")
-    if ctx.learn and ctx.learn[0] <= n[0] <= ctx.learn[1] and learn:
-        return "gen", f"from {who}: {learn}"
-    note = notes.get(_gen_key(block.splitlines()[0])) if block.strip() else None
-    if note:
-        return "gen", f"from {who}: {note}"
+    if ctx.learn and ctx.learn[0] <= n[0] <= ctx.learn[1] and gen_note_for(ctx.gen, "learn.stamp"):
+        return NEEDED
+    if block.strip() and gen_notes(ctx.gen).get(_gen_key(block.splitlines()[0])):
+        return NEEDED
     return None
 
 
@@ -1017,7 +1012,8 @@ def explain(ctx, first, last):
     for fn in EXPLAINERS:
         r = fn(ctx, (first, last), block)
         if r:
-            return r
+            # "ok": warranted and fine (the port's own settings, launcher, soundfont ...): needed, so the porter isn't asked about it
+            return NEEDED if r[0] == "ok" else r
     return None, None
 
 

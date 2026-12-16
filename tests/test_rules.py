@@ -243,9 +243,10 @@ class Planted(unittest.TestCase):
         self.assertTrue(all(a not in [x[0] for x in groups["Never runs"]] for a in game_file), "a game file may be the player's: not 'never runs'")
         self.assertNotIn("TG_OUT", text, ': "${TG_OUT:=alsa}" sets it')
         for want in ("exports `LD_LIBRARY_PATH` with the value it already has", "nothing in the port sets `TG_SIZE`",
-                     "the Unity template does this 32-bit check", "uses the `scale.txt` setting"):
+                     "the Unity template does this 32-bit check"):
             self.assertIn(want, text)
-        self.assertIn("Fine as it is", groups)
+        self.assertNotIn("scale.txt", text, "a setting the setup saved is warranted: not listed")
+        self.assertFalse(any(h.startswith("Fine as it is") for h in groups))
 
     def test_template_diff_explains_a_launcher_handoff(self):
         # FreeDink (PR 2934): MiniFE picks the D-Mod, writes the arguments to a file, the script reads them back and starts the game
@@ -277,14 +278,15 @@ class Planted(unittest.TestCase):
         self.assertEqual(shipped[0], "ok")
         self.assertIn("the `TimGM6mb.sf2` soundfont the port ships", shipped[1])
         self.assertEqual(missing, ("fix", "`soundfonts/gm.sf2` isn't in the port and nothing creates it, so MIDI music has no soundfont"))
-        f = next(x for x in found if x.rule == "sh.template-diff")
-        by_code = {code: (h.split(" (")[0].split(",")[0], r) for h, items in f.listing for _, _, code, r in items}
+        # with the warranted lines (launcher handoff, soundfont) needed, the one "shorter" line is under template-diff's size threshold
+        f = next((x for x in found if x.rule == "sh.template-diff"), None)
+        by_code = {code: (h.split(" (")[0].split(",")[0], r) for h, items in (f.listing if f else []) for _, _, code, r in items}
         text = "\n".join(f"{c} | {g} | {r}" for c, (g, r) in by_code.items())
         self.assertNotIn("FRONTEND=", text, "a variable naming a shipped file is needed")
         self.assertNotIn("rm -f gamedata.tar.gz", text, "removing the unpacked archive is the documented pattern")
-        self.assertIn("without the subshell and `set -o pipefail`", text)
-        self.assertIn("runs the port's own launcher `minife.aarch64`, which writes the choice to `$SELECTION_FILE`; the game starts only when something was picked", text)
-        self.assertIn("reads the choice `minife.aarch64` wrote to `$SELECTION_FILE`", text)
+        self.assertIn("without the subshell and `set -o pipefail`", explain._pipefail_extract(None, (1, 1), "  if ! (set -o pipefail; gunzip -c gamedata.tar.gz | tar --no-same-owner -xf -); then")[1])
+        self.assertNotIn("SELECTION_FILE", text, "the port's own launcher handoff is warranted: not listed")
+        self.assertNotIn("SDL_SOUNDFONTS", text, "a shipped soundfont is warranted: not listed")
         self.assertIn("sh.extract-guard", {x.rule for x in found})
 
     def _pmu_port(self, t, trimmed):
@@ -345,7 +347,8 @@ class Planted(unittest.TestCase):
         self.assertIn("nothing in the port sets these variables", text)
         self.assertRegex(text, r'chmod \+x "\$GAMEDIR/ua_host" \| Can go \| line \d+ already does the same')
         self.assertIn("the learning run starts the game with the player's own `HOME` and sound on", text)
-        self.assertIn("from portmaster-unity's launcher (`pmu port new`): the learning run", text)
+        self.assertNotIn("learn_stamp=", text, "the generator's learning run is needed: not listed")
+        self.assertNotIn("Fine as it is", text)
         self.assertNotIn("Not in the template, no known reason", text)
         self.assertIn("Delete what is listed under 'Never runs' and 'Can go'", f.fix)
         self.assertIn("sh.controller-config", rules)

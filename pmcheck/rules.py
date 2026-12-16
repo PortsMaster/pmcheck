@@ -1440,8 +1440,8 @@ def script_lean(port):
             shown = [(n, raw) for n, raw in extra if why[n][0] or not explain.commented(ctx, n)]
             blocks = []
             for n, raw in shown:
-                # one reason over one feature (a block that never runs, a generator's section) stays one entry across the lines it doesn't list
-                if blocks and why[n] == blocks[-1][3] and (n - blocks[-1][1] <= 2 or (why[n][0] in ("dead", "gen") and n - blocks[-1][1] <= 12)):
+                # one reason over one block that never runs stays one entry across the lines it doesn't list
+                if blocks and why[n] == blocks[-1][3] and (n - blocks[-1][1] <= 2 or (why[n][0] == "dead" and n - blocks[-1][1] <= 12)):
                     blocks[-1][1] = n
                 else:
                     blocks.append([n, n, raw, why[n]])
