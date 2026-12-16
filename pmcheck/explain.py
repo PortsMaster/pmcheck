@@ -7,8 +7,10 @@ built once per script by Context(port, script_text, port_json, helpers). Every t
 """
 import json
 import re
+from functools import lru_cache
+from pathlib import Path
 
-from . import data
+from . import data, scriptnorm
 
 GD = r"\"?\$\{?GAMEDIR\}?/"
 # shell names that are never the port's own state
@@ -31,8 +33,130 @@ class Context:
         self.dead_names = self._dead_names()    # {name: path} of variables and functions only the dead blocks use
         self.settings = self._settings()        # {variable: file} read from a file the port's setup writes
         self.armhf_vars = self._armhf_vars()    # variables holding the 32-bit loader's glibc version
+        self.uncalled = self._uncalled()        # {function: (first, last)} defined but never called
+        self.fixed_cases = self._fixed_cases()  # [(first, last, reason)] of case blocks no pattern of which matches the value
+        self.repeats = self._repeats()          # {line: earlier line} of a chmod/mkdir the script already ran at its top level
+        self.gen = gen_match(self.text)         # the script was written by a generator whose launcher pmcheck knows (templates/gen/)
+        self.learn = self._learn_range()        # (first, last) of portmaster-unity's learning run, or None
+
+    def forced(self):
+        """Lines template-diff lists even where they look like template or game-specific lines: blocks that never run and
+        commands the script already ran. A port has no use for either."""
+        out = set()
+        spans = [(a, b) for a, b, _ in self.dead] + list(self.uncalled.values()) + [(a, b) for a, b, _ in self.fixed_cases]
+        for a, b in spans:
+            out.update(range(a, b + 1))
+        out.update(self.repeats)
+        return {n for n in out if 0 < n <= len(self.raw) and not _filler(self.raw[n - 1])}
 
     # ---------------------------------------------------------------- port knowledge
+    def _uncalled(self):
+        out = {}
+        for name, (a, b) in functions(self.raw).items():
+            word = re.compile(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])")
+            used = any(word.search(l.split(" #")[0]) for i, l in enumerate(self.raw, 1)
+                       if not (a <= i <= b) and not l.strip().startswith("#"))
+            if not used:
+                out[name] = (a, b)
+        return out
+
+    def _literals(self, before):
+        """{variable: {values}} of plain literal assignments in the script above line `before` and in the files it sources there."""
+        vals = {}
+        rx = re.compile(r"^\s*(?:export\s+)?([A-Za-z_]\w*)=(\"[^\"$`]*\"|'[^']*'|[^\s;$`\"']*)\s*(?:#.*)?$")
+        texts = [l for l in self.raw[:before - 1]]
+        for rel, t in self.helpers:
+            base = re.escape(rel.rsplit("/", 1)[-1])
+            src = next((i for i, l in enumerate(self.raw, 1) if re.search(r"(?:source|^\s*\.|&&\s*\.)\s+\S*" + base, l) and not l.strip().startswith("#")), None)
+            if src and src < before:
+                texts += t.splitlines()
+        for l in texts:
+            m = rx.match(l)
+            if m:
+                vals.setdefault(m.group(1), set()).add(m.group(2).strip("\"'"))
+        return vals
+
+    def _fixed_cases(self):
+        """case "${X:-}" in a|b) ... where every assignment of X before it gives one literal value none of the patterns match."""
+        import fnmatch
+        out = []
+        for i, line in enumerate(self.raw):
+            m = re.match(r"\s*case\s+\"?\$\{?(\w+)(?::?-[^}]*)?\}?\"?\s+in\b(.*)", line)
+            if not m or m.group(1) in data.PM_ENV or m.group(1).startswith(data.PM_ENV_PREFIX):
+                continue
+            var, n = m.group(1), i + 1
+            if re.search(r"\besac\b", line):
+                end, body = n, [m.group(2)]
+            else:
+                end = next((j + 1 for j in range(i + 1, len(self.raw)) if re.match(r"\s*esac\b", self.raw[j])), None)
+                if end is None:
+                    continue
+                body = self.raw[i + 1:end - 1]
+            pats = [p for b in body for p in re.findall(r"(?:^|;;)\s*\(?([^()\s;][^();]*?)\)", b)]
+            pats = [a.strip().strip("\"'") for p in pats for a in p.split("|")]
+            vals = self._literals(n).get(var)
+            if not pats or not vals or len(vals) != 1 or any(p == "*" for p in pats):
+                continue
+            val = next(iter(vals))
+            if any(fnmatch.fnmatchcase(val, p) for p in pats):
+                continue
+            where = next((rel for rel, t in self.helpers if re.search(r"^\s*(?:export\s+)?" + var + r"=", t, re.M)), "the script")
+            reason = f"`{where}` sets `{var}={val}`, which none of the case's patterns ({', '.join(f'`{p}`' for p in pats[:4])}) match"
+            # an if whose body is only this case goes with it
+            first, last = n, end
+            j = i - 1
+            while j >= 0 and not self.raw[j].strip():
+                j -= 1
+            if j >= 0 and re.match(r"\s*if\b.*;\s*then\s*$", self.raw[j]):
+                k = end
+                while k < len(self.raw) and not self.raw[k].strip():
+                    k += 1
+                if k < len(self.raw) and re.match(r"\s*fi\s*$", self.raw[k]):
+                    first, last = j + 1, k + 1
+            out.append((first, last, reason))
+        return out
+
+    def _repeats(self):
+        """chmod/mkdir -p lines that repeat one the script already ran unconditionally (at its top level) above them."""
+        out, seen = {}, {}
+        top = self._top_level()
+        for n, l in enumerate(self.raw, 1):
+            s = re.sub(r"\s+#.*$", "", l.strip())
+            if not re.match(r"(\$\{?ESUDO\}?\s+)?(chmod\s+(\+x|[0-7]{3,4})|mkdir\s+-p)\s", s):
+                continue
+            if s in seen:
+                out[n] = seen[s]
+            elif n in top:
+                seen[s] = n
+        return out
+
+    def _top_level(self):
+        """Line numbers outside any if/for/while/case block, function or subshell."""
+        out, depth = set(), 0
+        for n, l in enumerate(self.raw, 1):
+            s = re.sub(r"\s+#.*$", "", re.sub(r"\"(?:\\.|[^\"\\])*\"|'[^']*'", "S", l.strip()))   # words inside quotes are text
+            if not s or s.startswith("#"):
+                continue
+            opens = len(re.findall(r"(?:^|[;\s])(if|for|while|until|case)\b", s)) + len(re.findall(r"\(\)\s*\{\s*$", s)) + (1 if re.match(r"\(\s", s) and ")" not in s else 0)
+            closes = len(re.findall(r"(?:^|[;\s])(fi|done|esac)\b", s)) + (1 if re.match(r"\}\s*$", s) else 0) + (1 if re.match(r"\)", s) else 0)
+            if depth == 0 and opens <= closes:
+                out.add(n)
+            depth = max(0, depth + opens - closes)
+        return out
+
+    def _learn_range(self):
+        if not self.gen:
+            return None
+        for i, l in enumerate(self.raw):
+            if re.match(r"\s*if\b", l) and "learn.stamp" in l:
+                depth = 0
+                for j in range(i, len(self.raw)):
+                    s = self.raw[j].split(" #")[0]
+                    depth += len(re.findall(r"(?:^|[;\s])if\b", s)) - len(re.findall(r"(?:^|[;\s])fi\b", s))
+                    if depth <= 0:
+                        return i + 1, j + 1
+        return None
+
     def _other_text(self):
         out = []
         if self.gamedir is None:
@@ -89,14 +213,22 @@ class Context:
         word = re.compile(r"(?<![\w.-])" + re.escape(top) + r"(?![\w-])")
         guard = re.compile(r"\[\[?\s+-[defrsxw]\s+" + GD + re.escape(rel))
         # made by a line of the script (a creating command that names it); a line that only uses it doesn't count
-        maker = re.compile(r"\b(mkdir|touch|cp|mv|ln|tar|unzip|7z\w*|rsync|install|curl|wget)\b|>>?\s*\S")
+        maker = re.compile(r"\b(mkdir|touch|cp|mv|ln|tar|unzip|7z\w*|rsync|install|curl|wget)\b|(?<![\d&])>>?\s*(?!&|/dev/null\b)\S")   # 2>/dev/null makes nothing
         for line in self.raw:
             s = line.strip()
             if s.startswith("#") or guard.search(line):
                 continue
             if word.search(line) and maker.search(line):
                 return True
-        return any(word.search(t) for _, t in self.others)
+        # another shell script of the port (a patchscript) makes it only with a creating command too: one that just
+        # tests or runs the path (portmaster-unity's setup probing pmhwdec/pmhwdec-test) doesn't make it
+        for rel, t in self.others:
+            if _shell(rel, t):
+                if any(word.search(l) and maker.search(l) for l in t.splitlines() if not l.strip().startswith("#")):
+                    return True
+            elif word.search(t):
+                return True
+        return False
 
     def _dead_ranges(self):
         """Blocks guarded by a test of a port path that isn't shipped and that nothing in the port creates."""
@@ -217,6 +349,68 @@ class Context:
         return ""
 
 
+def _filler(line):
+    """A line with nothing to explain on its own: blank, a comment or a block end."""
+    s = re.sub(r"\s+#.*$", "", line.strip())
+    return not s or s.startswith("#") or bool(re.fullmatch(r"fi|done|esac|;;|\}|then|do|else|\)", s))
+
+
+# ---------------------------------------------------------------- launchers written by a generator (templates/gen/)
+GEN_DIR = Path(__file__).parent / "templates" / "gen"
+GEN_NAMES = {"pmu": "portmaster-unity's launcher (`pmu port new`)"}
+
+
+def _gen_key(line):
+    return scriptnorm.norm(re.sub(r"@@\w+@@", "x", line), None)
+
+
+@lru_cache(maxsize=None)
+def gen_notes(name):
+    """{normalized line: pmcheck's note} of a generator's launcher, the note being the comment above the line's group."""
+    p = GEN_DIR / f"{name}.sh"
+    out, note, prev_comment = {}, None, False
+    if not p.exists():
+        return out
+    for l in p.read_text().splitlines()[1:]:
+        s = l.strip()
+        if not s:
+            note, prev_comment = None, False   # a blank line ends a group (the file's own header has no code under it)
+            continue
+        if s.startswith("#"):
+            text = s.lstrip("#").strip()
+            note = f"{note} {text}" if prev_comment and note else text
+            prev_comment = True
+            continue
+        prev_comment = False
+        k = _gen_key(l)
+        if k and note and not _filler(l):
+            out.setdefault(k, note)
+    return out
+
+
+def gen_note_for(name, marker):
+    """The note of the generator's first line containing `marker` (normalizing turns paths into P, so match the raw line)."""
+    p = GEN_DIR / f"{name}.sh"
+    if not p.exists():
+        return None
+    line = next((l for l in p.read_text().splitlines()[1:] if marker in l and not l.strip().startswith("#")), None)
+    return gen_notes(name).get(_gen_key(line)) if line else None
+
+
+def gen_match(text):
+    """The generator (templates/gen/<name>.sh) whose launcher this script was made from, or None: at least 25 of its lines."""
+    keys = {_gen_key(l) for l in text.splitlines() if not _filler(l)}
+    for p in sorted(GEN_DIR.glob("*.sh")) if GEN_DIR.is_dir() else []:
+        if len(keys & set(gen_notes(p.stem))) >= 25:
+            return p.stem
+    return None
+
+
+def _shell(rel, text):
+    """Is this port file a shell script (by name or its #! line)?"""
+    return rel.endswith((".sh", ".env")) or rel.rsplit("/", 1)[-1] == "patchscript" or bool(re.match(r"#!\s*\S*\b(ba|da)?sh\b", text))
+
+
 def functions(raw):
     """name -> (first line, last line), 1-based, of top-level shell functions."""
     out, cur = {}, None
@@ -240,6 +434,7 @@ GROUPS = {
     "fix": "Needs a fix",
     "ask": "Needs the crew's OK",
     "ok": "Fine as it is (the port's own settings)",
+    "gen": "Fine as it is (from the generator that wrote the script; a one-line comment above each block helps reviewers)",
     None: "Not in the template, no known reason (a one-line comment saying what it does is enough)",
 }
 
@@ -253,6 +448,58 @@ def _dead(ctx, n, block):
     path = path or next((ctx.dead_names[f] for f, (a, b) in functions(ctx.raw).items() if f in ctx.dead_names and a <= n[0] <= b), None)
     if path:
         return "dead", f"only used by the `{path}` block, which never runs"
+    for f, (a, b) in ctx.uncalled.items():
+        if a <= n[0] <= b:
+            return "dead", f"`{f}()` is defined but nothing calls it"
+    for a, b, reason in ctx.fixed_cases:
+        if a <= n[0] <= b:
+            return "dead", reason
+    return None
+
+
+def _repeat(ctx, n, block):
+    """chmod/mkdir -p the script already ran unconditionally above."""
+    if n[0] in ctx.repeats:
+        return "drop", f"line {ctx.repeats[n[0]]} already does the same"
+    return None
+
+
+def _learn_isolation(ctx, n, block):
+    """portmaster-unity's learning run started with the player's own HOME (the generator's launcher gives it a throwaway one)."""
+    if not ctx.learn or not (ctx.learn[0] <= n[0] <= ctx.learn[1]):
+        return None
+    st = ctx.statement(n[0])
+    if re.search(r"\bexport\b[^\n]*\bUA_JIT_WARM=learn\b", st):
+        sub = "\n".join(ctx.raw[n[0] - 1:ctx.learn[1]])
+        sub = sub[:sub.find(")") + 1] if ")" in sub else sub
+        missing = [v for v in ("HOME", "SDL_AUDIODRIVER") if not re.search(r"\b" + v + r"=", sub)]
+        if missing:
+            return "fix", ("the learning run starts the game with "
+                           + " and ".join({"HOME": "the player's own `HOME`", "SDL_AUDIODRIVER": "sound on"}[v] for v in missing)
+                           + "; portmaster-unity's launcher runs it with `HOME` and the `XDG_*` folders inside the throwaway `$L` folder and "
+                           "`SDL_AUDIODRIVER=dummy`, so it touches nothing of the player's and stays silent")
+    return None
+
+
+def _learn_section(ctx, n, block):
+    """Every line of portmaster-unity's learning run, even one a line rule would call unneeded: it is one feature."""
+    if ctx.learn and ctx.learn[0] <= n[0] <= ctx.learn[1]:
+        return _generator(ctx, n, block)
+    return None
+
+
+def _generator(ctx, n, block):
+    """A line of the launcher a generator wrote (templates/gen/): its section's note."""
+    if not ctx.gen:
+        return None
+    who = GEN_NAMES.get(ctx.gen, ctx.gen)
+    notes = gen_notes(ctx.gen)
+    learn = gen_note_for(ctx.gen, "learn.stamp")
+    if ctx.learn and ctx.learn[0] <= n[0] <= ctx.learn[1] and learn:
+        return "gen", f"from {who}: {learn}"
+    note = notes.get(_gen_key(block.splitlines()[0])) if block.strip() else None
+    if note:
+        return "gen", f"from {who}: {note}"
     return None
 
 
@@ -444,16 +691,20 @@ def _setting(ctx, n, block):
 
 def _unset_unset(ctx, n, block):
     """unset X of a variable nothing in the port sets: it is never there when the port starts from the menu."""
-    m = re.fullmatch(r"\s*unset\s+([A-Z]\w*)\s*", block)
+    m = re.fullmatch(r"\s*unset\s+((?:(?:[A-Z]\w*|\$\{![A-Z]\w*[*@]\})\s*)+)", block)
     if not m:
         return None
-    v = m.group(1)
-    if v in data.PM_ENV or v.startswith(data.PM_ENV_PREFIX) or v.startswith(("LD_", "HOME")):
-        return None
-    if any(re.search(r"(?:^|[\s;(&|])(?:export\s+)?" + v + r"=", line) for _, t in [("", ctx.text)] + ctx.helpers
-           for line in t.splitlines() if not line.strip().startswith("#")):
-        return None
-    return "drop", f"nothing in the port sets `{v}`, and a port started from the menu doesn't inherit it"
+    names = m.group(1).split()   # X, or ${!X*}: every variable whose name starts with X
+    lines = [line for _, t in [("", ctx.text)] + ctx.helpers for line in t.splitlines() if not line.strip().startswith("#")]
+    for w in names:
+        v = re.sub(r"^\$\{!|[*@]\}$", "", w)
+        if v in data.PM_ENV or v.startswith(data.PM_ENV_PREFIX) or v.startswith(("LD_", "HOME")):
+            return None
+        rx = r"(?:^|[\s;(&|])(?:export\s+)?" + re.escape(v) + (r"\w*=" if w.startswith("${!") else r"=")
+        if any(re.search(rx, line) for line in lines):
+            return None
+    what = f"`{names[0]}`" if len(names) == 1 else "these variables"
+    return "drop", f"nothing in the port sets {what}, and a port started from the menu doesn't inherit {'it' if len(names) == 1 else 'them'}"
 
 
 def _recheck_setup(ctx, n, block):
@@ -755,8 +1006,8 @@ def _installer_unpack(ctx, n, block):
     return "ok", f"unpacks `{name}`, the game files the player copies in"
 
 
-EXPLAINERS = [_dead, _port_file_name, _soundfont, _archive_rm, _pipefail_extract, _handoff, _chmod_port_file, _rubylib, _engine_probe, _installer_unpack, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
-              _env_guard, _controller_default, _answers, _patcher_guard, _kill_gptokeyb, _patcher_env, _bg_wait, _runtime_copy, _setup_cleanup, _migration, _knob, _note_echo]
+EXPLAINERS = [_dead, _repeat, _learn_isolation, _learn_section, _port_file_name, _soundfont, _archive_rm, _pipefail_extract, _handoff, _chmod_port_file, _rubylib, _engine_probe, _installer_unpack, _needed_export, _needed_patcher_vars, _patcher_questions, _self_export, _armhf_check, _setting, _unset_unset, _recheck_setup, _log_rotation, _device_echo, _arch_check, _dev_nodes, _trap_exit,
+              _env_guard, _controller_default, _answers, _patcher_guard, _kill_gptokeyb, _patcher_env, _bg_wait, _runtime_copy, _setup_cleanup, _migration, _generator, _knob, _note_echo]
 
 
 def explain(ctx, first, last):
@@ -771,7 +1022,11 @@ def explain(ctx, first, last):
 
 
 def commented(ctx, n):
-    """Does a comment right above the line (or above the if/for/case that holds it) already say why it is there?"""
+    """Does a comment right above the line (or above the if/for/case that holds it), or at its end, already say why it is there?"""
+    tail = re.search(r"\s#\s*(.+)$", ctx.raw[n - 1])
+    # a comment at the end of the line counts when it is a sentence (three words or more), not a unit such as "# bytes"
+    if tail and len(tail.group(1).split()) >= 3 and not re.search(r"[\"'][^\"']*\s#[^\"']*[\"']", ctx.raw[n - 1]):
+        return True
     i = n - 2
     for _ in range(3):
         if i < 0:

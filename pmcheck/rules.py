@@ -1422,21 +1422,26 @@ def script_lean(port):
         keys = templates.pick(text, [x.name for x in port.files()])
         extra = templates.extra_lines(text, keys, peer["keys"] if peer else (), frozenset(data.SCRIPT_LINES["lines"]))
         ind = peers.indirect_launch(text)   # reported by sh.launch-indirection
+        # what each line does and what already covers it; lines the port needs drop out, and so do unknown lines a comment explains
+        ctx = explain.Context(port, text, json_load(port),
+                              [(rel, port.read_text(port.root / rel)) for rel, _ in _script_parts(port, s, code)[1:]])
+        # blocks that never run and commands run twice are listed whole, template-looking lines included: a clean script has neither
+        have = {n for n, _ in extra}
+        raw_lines = text.splitlines()
+        extra = sorted(extra + [(n, raw_lines[n - 1].strip()) for n in ctx.forced() if n not in have])
         extra = [(n, raw) for n, raw in extra if not ind or n != ind[0]]
         ref = f"the closest merged port, {peer['name']}: {peers.url(peer)}" if peer else "merged ports of the same kind"
         length = (f"{n_code} lines of code, where merged {k.replace('+', ' + ')} ports have a median of {med or data.SCRIPT_MEDIAN}. ") if n_code > limit else ""
         # more than twice as long as a merged port of its kind: the most common reason reviewers send a script back (AGENTS.md)
         too_long = n_code >= 2 * (med or data.SCRIPT_MEDIAN) and n_code > limit
-        # what each line does and what already covers it; lines the port needs drop out, and so do unknown lines a comment explains
-        ctx = explain.Context(port, text, json_load(port),
-                              [(rel, port.read_text(port.root / rel)) for rel, _ in _script_parts(port, s, code)[1:]])
         why = {n: explain.explain(ctx, n, n) for n, _ in extra}
         extra = [(n, raw) for n, raw in extra if why[n] != explain.NEEDED]
         if len(extra) >= data.TEMPLATE_DIFF_MIN:
             shown = [(n, raw) for n, raw in extra if why[n][0] or not explain.commented(ctx, n)]
             blocks = []
             for n, raw in shown:
-                if blocks and n - blocks[-1][1] <= 2 and why[n] == blocks[-1][3]:
+                # one reason over one feature (a block that never runs, a generator's section) stays one entry across the lines it doesn't list
+                if blocks and why[n] == blocks[-1][3] and (n - blocks[-1][1] <= 2 or (why[n][0] in ("dead", "gen") and n - blocks[-1][1] <= 12)):
                     blocks[-1][1] = n
                 else:
                     blocks.append([n, n, raw, why[n]])
@@ -1453,9 +1458,30 @@ def script_lean(port):
                              if too_long else "None of them is an error; ")
                           + "below is what each block does, grouped by what to do with it.",
                           file=f, line=extra[0][0], listing=groups,
-                          fix=f"{compare}. Keep a block the port needs, with a one-line comment saying what it does.")
+                          fix=f"Delete what is listed under 'Never runs' and 'Can go', change what is under 'Needs a fix', and keep the rest; "
+                              f"a comment doesn't make a block that never runs needed. Give each block you keep without a note a one-line comment "
+                              f"above it saying what it does. {compare}.")
         elif length:
             yield Finding("sh.length", INFO, f"{length}It follows its template otherwise.", file=f, fix=f"Compare it with {ref} to see what can be shorter.")
+
+
+@check
+def unity_controller_config(port):
+    """portmaster-unity's ua_host reads the pad through SDL's GameController API: the Unity template hands it the device's
+    mapping from get_controls (export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig")."""
+    for s in port.scripts:
+        text = port.read_text(s)
+        code = "\n".join(l for l in text.splitlines() if not l.strip().startswith("#"))
+        if not re.search(r"^\s*(?:LD_\w+=\S+\s+)?\./ua_host(?:64)?\b", code, re.M) or "SDL_GAMECONTROLLERCONFIG" in code:
+            continue
+        parts = "\n".join(port.read_text(port.root / rel) for rel, _ in _script_parts(port, s)[1:])
+        if "SDL_GAMECONTROLLERCONFIG" in parts:
+            continue
+        n = next((i for i, l in enumerate(text.splitlines(), 1) if re.search(r"GPTOKEYB2?\b", l)), 0)
+        yield Finding("sh.controller-config", WARN, "The game reads the pad itself through ua_host (SDL GameController), but the script never hands it the "
+                      "device's mapping. `get_controls` puts it in `$sdl_controllerconfig`; without the export, SDL falls back to its own database, "
+                      "and buttons can be swapped or missing on handhelds it doesn't know.", file=port.rel(s), line=n,
+                      fix='export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"')
 
 
 # what a script the launch script hands the game to does that reviewers look for in a launch script
@@ -1903,7 +1929,7 @@ def script_hygiene(port):
             top = data.PORT_FILES["patchscript"]["max"]
             # portmaster-unity's generated setup is the same in every port made with it (merged hollowknight's has 282 lines);
             # the porter's own part is setup/hooks/ and setup.env, not this file
-            generated = re.search(r"pmunity port new|portmaster-unity", "\n".join(body.splitlines()[:12]))
+            generated = re.search(r"(?:pmunity|pmu) port new|portmaster-unity", "\n".join(body.splitlines()[:12]))
             if len(code) > top and not generated:
                 yield Finding("patcher.length", INFO, f"The patchscript has {len(code)} lines of code. Merged patchscripts have a median of {data.PORT_FILES['patchscript']['p50']} and at most {top}.",
                               file=f, fix="Split the work the game itself could do out of the patch step, and keep the patchscript to extracting, patching and cleaning up.")
@@ -2940,7 +2966,9 @@ def _script(port, s):
             t = port.read_text(p)
             if "[controls" in t and p.name not in body:
                 yield Finding("ini.unused", WARN, f"{port.rel(p)} looks like a gptokeyb2 config, but gptokeyb2 is launched without -c and nothing else uses it.",
-                              file=port.rel(p))
+                              file=port.rel(p),
+                              fix=f"When the game reads the pad itself and gptokeyb2 is only the exit hotkey, delete {p.name}: gptokeyb2 started without -c "
+                                  f"gives the hotkey on its own, as the templates do. When the file maps buttons, add `-c \"$GAMEDIR/{p.name}\"` to the gptokeyb2 line.")
 
 
 ARCHIVE_RE = re.compile(r"\.(zip|7z|rar|tar|tgz|gz|xz|bz2|zst|squashfs|xdelta|bps|ips|apk|pck|part\.?\d+)$", re.I)
@@ -3139,6 +3167,14 @@ def legal_steam(port):
                                         "support that build and name it first.")
             break
     disclosed = any(_STEAM_DISCLOSED.search(t) for r, t in _port_texts(port))
+    # the stub's source: linked from the port's texts (portmaster-unity's steamstub.c, a repo) or shipped as C source
+    source = any(re.search(r"https?://\S*(?:steam\S*stub|stub\S*steam|portmaster-unity)", t, re.I) for r, t in _port_texts(port)) or \
+        any(f.suffix in (".c", ".cpp") and "steam" in f.name.lower() for f in port.files())
+    if (stubs or embedded) and disclosed and source:
+        what = f"ships its own Steam API library ({', '.join(stubs[:3])})" if stubs else f"answers the game's Steam calls itself (`{embedded[0]}`)"
+        yield Finding("legal.steam-stub", INFO, f"The port {what}, and the README says it answers as a PC without Steam and links the stub's source. "
+                      "Nothing to change; reviewers check that the stub fakes no user, ownership or DLC.", file=(stubs or embedded)[0])
+        return
     if stubs or embedded:
         what = (f"ships its own Steam API library ({', '.join(stubs[:3])})" if stubs else
                 f"answers the game's Steam calls itself (`{embedded[0]}` has SteamAPI_Init and SteamAPI_RestartAppIfNecessary)")

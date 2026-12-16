@@ -1,5 +1,6 @@
 """python3 -m unittest discover -s tests   (from the repo root)"""
 import io
+import re
 import json
 import os
 import shutil
@@ -285,6 +286,86 @@ class Planted(unittest.TestCase):
         self.assertIn("runs the port's own launcher `minife.aarch64`, which writes the choice to `$SELECTION_FILE`; the game starts only when something was picked", text)
         self.assertIn("reads the choice `minife.aarch64` wrote to `$SELECTION_FILE`", text)
         self.assertIn("sh.extract-guard", {x.rule for x in found})
+
+    def _pmu_port(self, t, trimmed):
+        """A launcher written by portmaster-unity's `pmu port new` (templates/gen/pmu.sh), as a porter trimmed it or as written."""
+        gen = (Path(__file__).parent.parent / "pmcheck" / "templates" / "gen" / "pmu.sh").read_text()
+        body = "\n".join(l for l in gen.splitlines()[1:] if not l.strip().startswith("#")).replace("@@READY@@", ".setup_done")
+        # the apk route's lines and the variants of the same line (the file keeps both forms) stay out of one script
+        drop = ('ABI=$(', 'UA_HOST=ua_host64', 'if [ "$ABI"', '$UA_HOST', 'export UA_FPS=${UA_FPS:-10}')
+        lines = [l for l in body.splitlines() if not any(d in l for d in drop)]
+        body = "\n".join(lines)
+        body = re.sub(r'\n  if \[ ! -f "\$GAMEDIR/\.setup_done" \]; then\n    if \[ -f "\$GAMEDIR/setup/patchscript" \]; then\n    fi\n  fi\n',
+                      '\n  if [ ! -f "$GAMEDIR/.setup_done" ]; then\n    pm_finish\n    exit 1\n  fi\n', body)
+        body = body.replace('\nfi\n\nfi\n', '\nfi\n', 1)
+        if trimmed:
+            # what the trim took out: the EXIT trap, the learning run's throwaway HOME and silent sound, the gptokeyb2 -c
+            body = body.replace("trap 'pmhwdec_restore; pm_message_end' EXIT\n", "")
+            body = body.replace(' HOME="$L/home" XDG_CONFIG_HOME="$L/xdg/config" XDG_DATA_HOME="$L/xdg/data" \\\n      XDG_CACHE_HOME="$L/xdg/cache" XDG_STATE_HOME="$L/xdg/state"', "")
+            body = body.replace(" SDL_AUDIODRIVER=dummy", "")
+            body += '\nunset UA_PIC ${!UA_PIC_*} ${!UA_LOCKSTEP*}\nif [ "${ANALOG_STICKS:-2}" = 0 ]; then\n  case "${UA_DPAD_STICK:-}" in auto|auto,both) export UA_DPAD_STICK=1 ;; esac\nfi\n'
+            launch = '$GPTOKEYB2 "ua_host" &\npm_platform_helper "$GAMEDIR/ua_host"\n./ua_host "$GAMEDIR"\n'
+        else:
+            launch = ('export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"\n'
+                      '$GPTOKEYB2 "ua_host" -c "$GAMEDIR/testgame.ini" &\npm_platform_helper "$GAMEDIR/ua_host"\n./ua_host "$GAMEDIR"\n')
+        sh = GOOD_SH.split("mkdir -p")[0] + body + "\n" + launch + "\npm_finish\n"
+        make_port(t, sh=sh)
+        gd = Path(t) / "testgame"
+        (gd / "port.env").write_text("export UA_POINTER=1\nexport UA_DPAD_STICK=1\n")
+        (gd / "testgame.ini").write_text("[config]\n\n[controls]\n")
+        (gd / "gamedata").mkdir()
+        (gd / "setup").mkdir()
+        # portmaster-unity's setup only probes pmhwdec/ (a redirect to /dev/null makes nothing)
+        (gd / "setup" / "patchscript").write_text("#!/bin/bash\n# made with `pmu port new`\n" + "".join(f"echo {i}\n" for i in range(300))
+                                                  + 'chmod +x "$GAMEDIR/pmhwdec/pmhwdec-cedard" 2>/dev/null\n')
+        elf = (FIX / "hello.aarch64").read_bytes() + b"\0SteamAPI_Init\0SteamAPI_RestartAppIfNecessary\0"
+        (gd / "ua_host").write_bytes(elf)
+        (gd / "README.md").write_text(README.replace("Thanks.", "Thanks. The port uses portmaster-unity's Steam stub "
+                                                     "(https://github.com/wild1walker/portmaster-unity/blob/main/runtime/host/steamstub.c), "
+                                                     "which makes the game behave as though Steam is not running."))
+        if not trimmed:
+            (gd / "pmhwdec").mkdir()
+            (gd / "pmhwdec" / "pmhwdec-cedard").write_bytes(b"x")
+        port = load(t)
+        try:
+            return list(run_all(port))
+        finally:
+            port.cleanup()
+
+    def test_template_diff_knows_a_trimmed_pmu_launcher(self):
+        # 20 Minutes Till Dawn (2026-12): `pmu port new`'s launcher, trimmed by hand; the trim removed what made blocks work
+        with tempfile.TemporaryDirectory() as t:
+            found = self._pmu_port(t, trimmed=True)
+        rules = {x.rule for x in found}
+        f = next(x for x in found if x.rule == "sh.template-diff")
+        text = "\n".join(f"{code} | {h.split(' (')[0]} | {r}" for h, items in f.listing for _, _, code, r in items)
+        self.assertIn('if [ -d "$GAMEDIR/pmhwdec" ]; then | Never runs | `pmhwdec` isn\'t in the port', text)
+        self.assertIn("pmhwdec_restore() { | Never runs", text)
+        self.assertIn("`testgame/port.env` sets `UA_DPAD_STICK=1`, which none of the case's patterns (`auto`, `auto,both`) match", text)
+        self.assertIn("nothing in the port sets these variables", text)
+        self.assertRegex(text, r'chmod \+x "\$GAMEDIR/ua_host" \| Can go \| line \d+ already does the same')
+        self.assertIn("the learning run starts the game with the player's own `HOME` and sound on", text)
+        self.assertIn("from portmaster-unity's launcher (`pmu port new`): the learning run", text)
+        self.assertNotIn("Not in the template, no known reason", text)
+        self.assertIn("Delete what is listed under 'Never runs' and 'Can go'", f.fix)
+        self.assertIn("sh.controller-config", rules)
+        self.assertIn("ini.unused", rules)
+        self.assertNotIn("patcher.length", rules, "portmaster-unity's generated patchscript is not the porter's to shorten")
+        stub = next(x for x in found if x.rule == "legal.steam-stub")
+        self.assertEqual((stub.severity, stub.fix), ("INFO", ""))
+        self.assertIn("Nothing to change", stub.message)
+
+    def test_template_diff_leaves_a_whole_pmu_launcher_alone(self):
+        with tempfile.TemporaryDirectory() as t:
+            found = self._pmu_port(t, trimmed=False)
+        rules = {x.rule for x in found}
+        self.assertNotIn("sh.controller-config", rules)
+        self.assertNotIn("ini.unused", rules)
+        f = next((x for x in found if x.rule == "sh.template-diff"), None)
+        text = "" if f is None else "\n".join(f"{code} | {h.split(' (')[0]} | {r}" for h, items in f.listing for _, _, code, r in items)
+        self.assertNotIn("the learning run starts the game", text)
+        self.assertNotIn("`pmhwdec` isn't in the port", text, "pmhwdec/ ships here")
+        self.assertNotIn("defined but nothing calls it", text, "the EXIT trap calls pmhwdec_restore")
 
     def test_template_diff_explains_a_two_build_launcher(self):
         # Hylics (PR 2918): a launch library test picks a second mkxp-z build, an itch.io exe unpacked with a bundled 7za
