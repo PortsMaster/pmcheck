@@ -68,8 +68,8 @@ GAMEINFO = """<?xml version="1.0" encoding="utf-8"?>
 README = "## Notes\n\nThanks.\n\n## Controls\n\n| A | Jump |\n\n## Compile\n\nmake\n"
 
 
-def png(w, h):
-    raw = b"".join(b"\x00" + b"\x00" * (w * 3) for _ in range(h))
+def png(w, h, shade=0):
+    raw = b"".join(b"\x00" + bytes([shade]) * (w * 3) for _ in range(h))
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
@@ -89,7 +89,7 @@ def make_port(root, **over):
     (gd / "gameinfo.xml").write_text(over.get("gameinfo", GAMEINFO))
     (gd / "README.md").write_text(README)
     (gd / "testing_thread.txt").write_text("x")
-    (gd / "screenshot.png").write_bytes(png(*over.get("shot", (640, 480))))
+    (gd / "screenshot.png").write_bytes(png(*over.get("shot", (640, 480)), shade=1))   # not the same file as the cover
     (gd / "cover.png").write_bytes(png(640, 480))
     (gd / "licenses" / "LICENSE.testgame").write_text("MIT")
     for i in range(over.get("extra_files", 0)):
@@ -577,6 +577,137 @@ class Planted(unittest.TestCase):
             make_port(t)
             (Path(t) / "testgame" / "licenses" / "LICENSE.testgame").unlink()
             self.assertIn("licenses.empty", rules_of(t))
+
+
+class Reviews0271(unittest.TestCase):
+    """Cases from the 2026-12-16 reviews: Carmen, Ship of Harkinian (MV PR 197), OpenTennis, Diablo II Reimagined, a Drive folder."""
+
+    def found(self, t, setup=None, base=None):
+        if setup:
+            setup(Path(t), Path(t) / "testgame")
+        port = load(t)
+        port.pr_base = base
+        try:
+            return list(run_all(port))
+        finally:
+            port.cleanup()
+
+    def test_love_runtime_ships_with_portmaster(self):
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, attr={"runtime": ["love_11.5"]})
+            f = next(x for x in self.found(t) if x.rule == "port.json.runtime")
+        self.assertEqual(f.severity, "WARN")
+        self.assertIn("comes with PortMaster itself", f.message)
+        self.assertEqual(f.fix, '"runtime": []')
+
+    def test_player_rom_is_not_free(self):
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, attr={"rtr": False, "availability": "free", "inst": "You need to provide your own roms. Put them in baseroms."})
+            self.assertIn("port.json.availability", {x.rule for x in self.found(t)})
+        with tempfile.TemporaryDirectory() as t:
+            # a free download, and /roms/ in the launch script's header, are not a dump of a game the player owns
+            make_port(t, attr={"rtr": False, "availability": "free", "inst": "Download the game free at itch.io and copy data.win into assets."})
+            self.assertNotIn("port.json.availability", {x.rule for x in self.found(t)})
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, attr={"rtr": False, "availability": "free", "inst": "Place the BIOS ROM files in the bios folder."})
+            self.assertNotIn("port.json.availability", {x.rule for x in self.found(t)}, "an emulator's system ROMs are not the game")
+
+    def test_update_keeps_porters_and_paid(self):
+        base = {"attr": {"porter": ["Jeod", "beniamino", "monkeyx-net"], "availability": "paid"}}
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, attr={"porter": ["beniamino", "monkeyx-net"], "availability": "free", "rtr": False,
+                               "inst": "You need to provide your own roms."})
+            fs = self.found(t, base=base)
+        gone = next(x for x in fs if x.rule == "port.json.porter-removed")
+        self.assertIn("`Jeod`", gone.message)
+        self.assertEqual(gone.fix, '"porter": ["Jeod", "beniamino", "monkeyx-net"]')
+        avail = [x for x in fs if x.rule == "port.json.availability"]
+        self.assertEqual(len(avail), 1, "one availability note, the update's")
+        self.assertIn('from "paid" to "free"', avail[0].message)
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, attr={"porter": ["Jeod", "beniamino", "monkeyx-net", "new"]})
+            self.assertNotIn("port.json.porter-removed", {x.rule for x in self.found(t, base=base)})
+
+    def test_screenshot_copied_from_cover(self):
+        def same(root, gd):
+            (gd / "screenshot.png").write_bytes((gd / "cover.png").read_bytes())
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t)
+            self.assertIn("images.screenshot-copy", {x.rule for x in self.found(t, same)})
+
+    def test_kill_name_variable_holding_a_path(self):
+        sh = GOOD_SH.replace('$GPTOKEYB2 "testgame" &', 'binary="$GAMEDIR/testgame.aarch64"\n$GPTOKEYB2 "$binary" &')
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=sh)
+            f = next(x for x in self.found(t) if x.rule == "sh.gptokeyb-name")
+        self.assertIn("holds a path", f.message)
+        self.assertEqual(f.fix, '$GPTOKEYB2 "testgame.aarch64" &')
+
+    def test_shipped_game_data(self):
+        def data(root, gd):
+            (gd / "README.md").write_text(README.replace("Thanks.", "Thanks. Art, text and songs come from your own disk images."))
+            (gd / "world.lua").write_text("-- generated by export_lua.py; do not edit\nlocal W = {}\n")
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t)
+            f = next(x for x in self.found(t, data) if x.rule == "legal.shipped-data")
+        self.assertIn("`testgame/world.lua`", f.message)
+        def reads(root, gd):
+            data(root, gd)
+            (root / "Test Game.sh").write_text(GOOD_SH.replace("./testgame.aarch64", 'for f in "$GAMEDIR/gamedata/"*.dsk; do ./testgame.aarch64 "$f"; done'))
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t)
+            self.assertNotIn("legal.shipped-data", {x.rule for x in self.found(t, reads)}, "the port reads the player's disks")
+
+    def test_player_folder_missing(self):
+        sh = GOOD_SH.replace("./testgame.aarch64", 'for rom in "$GAMEDIR/baseroms/"*.z64; do ROMS+=("$rom"); done\n./testgame.aarch64 "${ROMS[@]}"')
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=sh)
+            f = next(x for x in self.found(t) if x.rule == "files.data-folder")
+        self.assertIn("`baseroms/`", f.message)
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t, sh=sh)
+            def ship(root, gd):
+                (gd / "baseroms").mkdir()
+                (gd / "baseroms" / "PUT_ROMS_HERE.txt").write_text("x")
+            self.assertNotIn("files.data-folder", {x.rule for x in self.found(t, ship)})
+
+    def test_decomp_in_licence_notice(self):
+        def notice(root, gd):
+            (gd / "licenses" / "THIRD-PARTY-NOTICES.txt").write_text("monster AI, quests and items follow D2MOO's reconstruction\nof the original code.\n")
+        with tempfile.TemporaryDirectory() as t:
+            make_port(t)
+            f = next(x for x in self.found(t, notice) if x.rule == "legal.decomp")
+        self.assertIn('"reconstruction of the original code"', f.message)
+
+    def test_upstream_decomp_repo(self):
+        from unittest import mock
+        from pmcheck import data
+        info = {"repo": "someone/remaster", "created": "2026-10-07T12:50:52Z", "ai": ["CLAUDE.md"],
+                "decomp": ("docs/DEVELOPING.md", "rebuild the private analysis folder (decompilation, save states)")}
+        def readme(root, gd):
+            (gd / "README.md").write_text(README.replace("Thanks.", "Thanks to [the author](https://github.com/someone/remaster)."))
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(data, "upstream_repo", return_value=info) as up:
+            make_port(t)
+            f = next(x for x in self.found(t, readme) if x.rule == "legal.upstream")
+            up.assert_called_with("someone", "remaster")
+        self.assertEqual(f.severity, "WARN")
+        self.assertIn("`CLAUDE.md`", f.message)
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(data, "upstream_repo", return_value=dict(info, decomp=None)):
+            make_port(t)
+            self.assertNotIn("legal.upstream", {x.rule for x in self.found(t, readme)}, "AI files alone are no decomp")
+
+    def test_drive_folder_listing(self):
+        from pmcheck import drive
+        page = ('<div class="flip-entry"><a href="https://drive.google.com/file/d/1EPO4atkc9Z8jPpnLDH_ac3SPKu-nUxHZ/view?usp=drive_web" target="_blank">'
+                '<div class="flip-entry-info"><div class="flip-entry-title">koreader.zip</div></div></a></div>'
+                '<div class="flip-entry"><a href="https://drive.google.com/file/d/1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/view" target="_blank">'
+                '<div class="flip-entry-info"><div class="flip-entry-title">notes &amp; info.txt</div></div></a></div>')
+        self.assertEqual(drive.folder_id("https://drive.google.com/drive/folders/1urXsckc9TQuB47z40s7kZGila8jNSeeS?usp=sharing"), "1urXsckc9TQuB47z40s7kZGila8jNSeeS")
+        self.assertIsNone(drive.folder_id("https://drive.google.com/file/d/1EPO4atkc9Z8jPpnLDH_ac3SPKu-nUxHZ/view"))
+        self.assertEqual(drive.folder_files(page)[1][0], "notes & info.txt")
+        self.assertEqual(drive.folder_zips(page), [("koreader.zip", "https://drive.usercontent.google.com/download?id=1EPO4atkc9Z8jPpnLDH_ac3SPKu-nUxHZ&export=download&confirm=t")])
+        with self.assertRaises(ValueError):
+            drive.folder_zips(page.replace("koreader.zip", "koreader.7z"))
 
 
 class Relaxed(unittest.TestCase):

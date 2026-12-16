@@ -14,9 +14,10 @@ from .model import load, LoadError
 from .rules import run_all
 
 
-def check_one(path, ai=False, pr=False, pr_files=None):
+def check_one(path, ai=False, pr=False, pr_files=None, pr_base=None):
     port = load(path, pr=pr)
     port.pr_outside = pr_files or []   # files the pull request changes (pr.outside-ports)
+    port.pr_base = pr_base             # the port.json on the base branch, for an update (port.json.porter-removed)
     try:
         findings = run_all(port)
         ai_result = None
@@ -40,6 +41,7 @@ def main(argv=None):
     ap.add_argument("--pr", action="store_true", help="strict PortMaster-New PR layout (metadata next to the .sh)")
     ap.add_argument("--sweep", action="store_true", help="path is a folder of ports; print rule hit counts")
     ap.add_argument("--pr-files", help="file listing every path the pull request changes, one per line (pr.outside-ports)")
+    ap.add_argument("--pr-base", help="the port's port.json on the base branch, for a PR that updates a merged port")
     a = ap.parse_args(argv)
 
     if a.sweep:
@@ -70,7 +72,9 @@ def main(argv=None):
             listing = Path(tmp) / "pr-files.txt"
             listing.write_text("\n".join(info.get("files", [])) + "\n")
             for d in dirs:
+                base = ghpr.base_json_path(d)
                 rc = max(rc, main([str(d), "--pr", "--format", a.format, "--prefix", f"ports/{d.name}/", "--pr-files", str(listing)]
+                                  + (["--pr-base", str(base)] if base.is_file() else [])
                                   + (["--ai"] if a.ai else []) + (["--warn-only"] if a.warn_only else [])))
             return rc
         except ghpr.PRError as e:
@@ -81,7 +85,14 @@ def main(argv=None):
 
     try:
         pr_files = [x for x in Path(a.pr_files).read_text().splitlines() if x.strip()] if a.pr_files else None
-        name, findings, ai = check_one(a.path, a.ai, a.pr, pr_files)
+        pr_base = None
+        if a.pr_base:
+            import json
+            try:
+                pr_base = json.loads(Path(a.pr_base).read_text())
+            except (OSError, ValueError):
+                pr_base = None
+        name, findings, ai = check_one(a.path, a.ai, a.pr, pr_files, pr_base)
     except LoadError as e:
         print(f"pmcheck: {e}", file=sys.stderr)
         return 2

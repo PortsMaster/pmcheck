@@ -22,14 +22,13 @@ import aiohttp
 import discord
 from discord import app_commands
 
-from pmcheck import __version__, ghpr
+from pmcheck import __version__, drive as gdrive, ghpr
 
 ALLOWED_HOSTS = {
     "cdn.discordapp.com", "media.discordapp.net",
     "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com", "codeload.github.com",
     "drive.usercontent.google.com",
 }
-DRIVE_LINK = re.compile(r"https://drive\.google\.com/(?:file/d/([\w-]{20,})(?:/[^?#]*)?|(?:open|uc)\?(?:[^#]*&)?id=([\w-]{20,}))(?:[?&#].*)?")
 TOKEN = os.environ["DISCORD_TOKEN"]
 GUILD = discord.Object(id=int(os.environ["GUILD_ID"]))
 ADMIN_ROLES = {int(x) for x in os.environ.get("ADMIN_ROLE_IDS", "").split(",") if x.strip()}
@@ -54,8 +53,18 @@ def is_admin(member):
 
 def drive_download(url):
     """Direct download link for a Google Drive file share link, else None."""
-    m = DRIVE_LINK.fullmatch(url)
-    return f"https://drive.usercontent.google.com/download?id={m.group(1) or m.group(2)}&export=download&confirm=t" if m else None
+    return gdrive.file_download(url)
+
+
+async def drive_folder_zips(fid):
+    """[(title, download url)] of the zips in a shared Drive folder (its embedded folder view; no API key needed)."""
+    timeout = aiohttp.ClientTimeout(total=60)
+    async with aiohttp.ClientSession(timeout=timeout) as s:
+        async with s.get(gdrive.folder_view(fid), allow_redirects=True, max_redirects=3) as r:
+            if r.status != 200 or r.url.host != "drive.google.com":
+                raise ValueError(f"could not list the Drive folder (HTTP {r.status}); share it with \"Anyone with the link\"")
+            page = await r.text()
+    return gdrive.folder_zips(page)
 
 
 def url_ok(url):
@@ -89,10 +98,11 @@ async def download(url, dest):
 
 
 async def run_pmcheck(zip_path, fmt, workdir, pr=False, ai=True, budget=600, pr_files=None):
+    base = ghpr.base_json_path(zip_path) if pr else None
     # TMPDIR inside the per-check folder: even a killed check leaves nothing outside it.
     env = dict(os.environ, TMPDIR=str(workdir), PMCHECK_AI_BUDGET=str(max(0, int(budget) - 30)))
     args = [str(zip_path), "--format", fmt, "--warn-only", *(["--ai"] if ai else []), *(["--pr"] if pr else []),
-            *(["--pr-files", str(pr_files)] if pr_files else [])]
+            *(["--pr-files", str(pr_files)] if pr_files else []), *(["--pr-base", str(base)] if base and base.is_file() else [])]
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-I", "-m", "pmcheck", *args,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
@@ -156,20 +166,32 @@ async def free(inter):
 
 
 @tree.command(name="checkport", description="Check a PortMaster port zip against the packaging guidelines", guild=GUILD)
-@app_commands.describe(url="Port .zip link (Discord, GitHub, Google Drive) or a PortMaster-New / MV-New pull request link")
+@app_commands.describe(url="Port .zip link (Discord, GitHub, Google Drive file or folder) or a PortMaster-New / MV-New pull request link")
 @app_commands.default_permissions(manage_messages=True)
 @app_commands.guild_only()
 async def checkport(inter: discord.Interaction, url: str):
     url = url.strip()
     prn = ghpr.pr_number(url)
     drive = drive_download(url)
-    name = f"PR #{prn}" if prn else "Google Drive file" if drive else (Path(urlparse(url).path).name or "?")
+    folder = gdrive.folder_id(url)
+    name = f"PR #{prn}" if prn else "Google Drive file" if drive else "Google Drive folder" if folder else (Path(urlparse(url).path).name or "?")
     log(f"/checkport {name} by {inter.user}")
     if not await admin(inter):
         return
+    if folder:
+        try:
+            files = await drive_folder_zips(folder)
+        except (ValueError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            log(f"  rejected: {e}")
+            await inter.response.send_message(f"{str(e)[0].upper()}{str(e)[1:]}.", ephemeral=True)
+            return
+        log(f"  folder: {', '.join(t for t, _ in files)}")
+        if await free(inter):
+            await run_check(inter, url, drive=True, files=files)
+        return
     if not prn and not drive and not url_ok(url):
         log(f"  rejected: host {urlparse(url).hostname}")
-        await inter.response.send_message("Send a port .zip link (Discord attachment, GitHub release asset or Google Drive file) or a PortMaster-New / PortMaster-MV-New pull request link. On mobile, use Apps → Check port on the message with the zip.", ephemeral=True)
+        await inter.response.send_message("Send a port .zip link (Discord attachment, GitHub release asset, Google Drive file or folder) or a PortMaster-New / PortMaster-MV-New pull request link. On mobile, use Apps → Check port on the message with the zip.", ephemeral=True)
         return
     if await free(inter):
         await run_check(inter, drive or url, prn=prn, drive=bool(drive))
@@ -192,8 +214,8 @@ async def checkport_message(inter: discord.Interaction, message: discord.Message
         await run_check(inter, url)
 
 
-async def run_check(inter, url, prn=None, drive=False):
-    """Download and check a PR or one port zip, then post the report."""
+async def run_check(inter, url, prn=None, drive=False, files=None):
+    """Download and check a PR, one port zip, or the zips of a Drive folder (files: [(title, download url)]), then post the report."""
     await inter.response.defer(thinking=True)
     async with lock:
         tmp = Path(tempfile.mkdtemp(prefix="pmbot-"))
@@ -207,11 +229,14 @@ async def run_check(inter, url, prn=None, drive=False):
                 pr_files = tmp / "pr-files.txt"
                 pr_files.write_text("\n".join(info.get("files", [])) + "\n")
             else:
-                targets, title = [tmp / "port.zip"], None
-                try:
-                    await download(url, targets[0])
-                except ValueError as e:
-                    raise ValueError(f"{e} (share the Drive file with \"Anyone with the link\")" if drive else str(e)) from None
+                files = files or [(None, url)]
+                targets, title = [tmp / f"port{i}.zip" for i in range(len(files))], None
+                for target, (fname, furl) in zip(targets, files):
+                    try:
+                        await download(furl, target)
+                    except ValueError as e:
+                        what = f"{fname}: {e}" if fname else str(e)
+                        raise ValueError(f"{what} (share the Drive file with \"Anyone with the link\")" if drive else what) from None
             log(f"  downloaded in {time.monotonic() - t0:.0f}s; running rules + AI review")
             results, mds = [], []
             for i, target in enumerate(targets):

@@ -168,10 +168,29 @@ def fetch(url, dest, max_bytes, log=print, remote=None):
         raise PRError("Not a PortMaster-New or PortMaster-MV-New pull request link.")
     base, n = got
     try:
-        return _fetch_git(n, dest, max_bytes, log, remote or f"https://github.com/{base}.git", base)
+        info, dirs = _fetch_git(n, dest, max_bytes, log, remote or f"https://github.com/{base}.git", base)
     except _GitUnavailable as e:
         log(f"  git fetch unavailable ({e}); using the GitHub API")
-        return _fetch_api(n, dest, max_bytes, log, base)
+        info, dirs = _fetch_api(n, dest, max_bytes, log, base)
+    save_base_json(base, dirs)
+    return info, dirs
+
+
+def base_json_path(port_dir):
+    """Where fetch() keeps the base branch's port.json of a port folder it downloaded (next to the folder, not in it)."""
+    return Path(port_dir).parent / f"{Path(port_dir).name}.base-port.json"
+
+
+def save_base_json(repo, dirs):
+    """The base branch's port.json of each port the PR changes, for the rules that compare an update with the port as it is
+    (port.json.porter-removed). A new port has none; a download failure only skips that comparison."""
+    for d in dirs:
+        q = urllib.parse.quote(f"ports/{Path(d).name}/port.json")
+        try:
+            data = _get(f"{RAW}/{repo}/HEAD/{q}", raw=True, tries=2)
+        except PRError:
+            continue
+        base_json_path(d).write_bytes(data)
 
 
 def _git(cwd, *args, timeout=300, data=None):

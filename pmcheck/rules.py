@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import zipfile
 import xml.etree.ElementTree as ET
 from functools import lru_cache
 from pathlib import Path
@@ -354,6 +355,13 @@ def port_json(port):
     for r in runtimes:
         if " " in r:
             yield Finding("port.json.runtime", ERROR, f"runtime {r!r} is a display label; use the catalog key (e.g. weston_pkg_0.2).", file=f)
+        elif re.sub(r"\.squashfs$", "", r) in data.BUILTIN_RUNTIMES:
+            name = re.sub(r"\.squashfs$", "", r)
+            rest = [x for x in runtimes if x != r]
+            yield Finding("port.json.runtime", WARN, f"`{name}` comes with PortMaster itself (`{data.BUILTIN_RUNTIMES[name]}`, the PortMaster app runs on it), "
+                          "so the port needs no runtime download for it. Listed in `runtime`, harbourmaster looks for it among the downloadable runtimes, "
+                          "doesn't find it, and tells the player the runtime failed to install. Merged LÖVE ports leave it out.", file=f,
+                          fix=f'"runtime": {json.dumps(rest)}')
         else:
             # harbourmaster appends .squashfs and looks the name up in the catalog (harbour.py runtime_check)
             sq = r if r.endswith(".squashfs") else r + ".squashfs"
@@ -567,6 +575,11 @@ def images(port):
         if csize and tuple(csize) != (640, 480):
             yield Finding("images.cover-size", ERROR, f"cover is {csize[0]}x{csize[1]}, must be 640x480.", file=port.rel(cov),
                           fix=f"Make a 640x480 cover with {data.COVER_GENERATOR}")
+    if shot and cov and shot.read_bytes() == cov.read_bytes():
+        # the screenshot shows the game running on a device; a cover copied over it shows players nothing of the game
+        yield Finding("images.screenshot-copy", WARN, f"{shot.name} is the same file as {cov.name}. The screenshot shows the game running, captured on a device "
+                      "(4:3, 640x480); a copy of the cover tells players nothing about how it plays.", file=port.rel(shot),
+                      fix="Capture the game on a device and save it as screenshot.png.")
     if not cov:
         yield Finding("images.no-cover", INFO, "No cover.png; the screenshot is used in its place.",
                       fix=f"Make one with {data.COVER_GENERATOR}")
@@ -1063,6 +1076,16 @@ def licences(port):
         yield Finding("port.json.store", INFO, 'availability is "paid" but store is empty. The store page of a game that is sold goes in port.json\'s `store` list '
                       "(278 of the 292 paid ports in the catalog have one), so players can find where to buy it.", file=port.rel(port.meta_file("port.json")) if port.meta_file("port.json") else "port.json",
                       fix='"store": [{"name": "Steam", "gameurl": "https://store.steampowered.com/app/<id>/", "developerurl": "https://<developer site>/"}]')
+    # the player supplies a dump of a game they own (ROM, disc image, their own copy): that game isn't free
+    was_paid = str(((getattr(port, "pr_base", None) or {}).get("attr") or {}).get("availability") or "").lower() == "paid"
+    if attr.get("rtr") is False and str(attr.get("availability") or "").lower() in ("free", "full") and not was_paid:
+        code = lambda s: "\n".join(re.sub(r"\s#.*$", "", l) for l in port.read_text(s).splitlines() if not l.strip().startswith("#"))
+        texts = [(r, t) for r, t in _port_texts(port) if r != "gameinfo.xml"] + [(port.rel(s), code(s)) for s in port.scripts]
+        hit = next(((r, m.group(0)) for r, t in texts for m in [PLAYER_DUMP_RE.search(t)] if m), None)
+        if hit:
+            yield Finding("port.json.availability", WARN, f'availability is "{attr.get("availability")}", but the player has to supply their own copy of a game '
+                          f'({hit[0]}: "{hit[1]}"). A game the player has to own is not free: PortMaster lists these ports as "paid".',
+                          file=port.rel(json_load_path(port)) if json_load_path(port) else "", fix='"availability": "paid"')
     if attr.get("rtr") is True and attr.get("availability") == "paid":
         # rtr = everything ships with the port; paid = the player buys and copies in the game files
         yield Finding("port.json.rtr", ERROR, 'rtr is true but availability is "paid": the player supplies the game files, so the port is not ready to run.',
@@ -2497,10 +2520,15 @@ def _script(port, s):
             continue
         # a path as the name: gptokeyb2 runs `pkill -9 '<name>'` (util.c), and pkill matches the process name, which has no folders.
         # A long plain name is fine: the gmloadernext template passes "gmloadernext.aarch64" (20 characters) in hundreds of merged ports.
-        if "-X" not in toks and re.match(r"\s*\$\{?GPTOKEYB2\}?", l) and "/" in lit and re.fullmatch(r"(?:\$\{?\w+\}?|[\w./-])+", lit):
-            short = re.sub(r".*/", "", lit)
+        # a variable holding a path (binary="$game/diablo-ii"; $GPTOKEYB2 "$binary") is a path too
+        var = re.fullmatch(r"\$\{?(\w+)\}?", lit)
+        held = next((m.group(1).strip("\"'") for m in (re.match(r"\s*(?:export\s+)?" + var.group(1) + r"=(\"[^\"]*\"|'[^']*'|\S+)\s*$", x) for _, x in code) if m), "") if var else ""
+        path = held if "/" in held and re.fullmatch(r"(?:\$\{?\w+\}?|[\w./-])+", held) else lit
+        if "-X" not in toks and re.match(r"\s*\$\{?GPTOKEYB2\}?", l) and "/" in path and re.fullmatch(r"(?:\$\{?\w+\}?|[\w./-])+", path):
+            short = re.sub(r".*/", "", path)
             if "$" not in short:
-                yield Finding("sh.gptokeyb-name", INFO, f"The kill-switch name `{name}` is a path. gptokeyb2 hands it to `pkill`, which matches the process name "
+                what = f"`{name}` holds a path (`{held}`)" if path is held else f"`{name}` is a path"
+                yield Finding("sh.gptokeyb-name", INFO, f"The kill-switch name {what}. gptokeyb2 hands it to `pkill`, which matches the process name "
                               "(the file name, no folders), so the path may never match and Select + Start may not close the game. "
                               "PortMaster's templates pass the plain file name.",
                               file=f, line=n, fix=f'$GPTOKEYB2 "{short}" &')
@@ -3051,9 +3079,16 @@ def launch_target(port):
 
 
 RECOMP_RE = re.compile(r"\b(?:static(?:ally)?[ -])?re-?compil(?:ation|ed|er)\b|\brecomp\b", re.I)
-DECOMP_RE = re.compile(r"\bdecompil(?:ation|ed|er)\b|\bdecomp\b", re.I)
+DECOMP_RE = re.compile(r"\bdecompil(?:ation|ed|er)\b|\bdecomp\b|reconstruction\s+of\s+the\s+original(?:\s+game'?s?)?\s+code", re.I)
 # a recomp translated on the device: the recompiler's config or patch, a Patcher run, an xdelta
 ON_DEVICE_RE = re.compile(r"\.(toml|patch|xdelta|bps)$|^patchscript", re.I)
+
+
+# a dump of a game the player owns: ROMs, disc or disk images, "your own copy"
+# (not /roms/, the ports folder's parent in every launch script; not BIOS or system ROMs, which an emulator's port may ask for)
+PLAYER_DUMP_RE = re.compile(r"(?<![/\w.])(?:base)?roms?\b(?![/\w]|\s*hack)(?![^.\n]{0,60}\bbios\b)(?<!system roms)(?<!bios roms)"
+                            r"|\b(?:disc|iso) images?\b|(?<![/\w])\w*\.iso\b|\.(?:z64|n64|v64|sfc|smc|nes|gba|nds|cue|chd)\b"
+                            r"|\byour own (?:copy|disc|rom|roms|dump|game files|(?:disc|disk) images?)\b|\b(?:disc|copy) you own\b", re.I)
 
 
 def _port_texts(port):
@@ -3072,12 +3107,150 @@ def _port_texts(port):
     return out
 
 
+# a data file that says it was made from the game's own files
+_DERIVED_HEAD = re.compile(r"(?:generated|extracted|exported|dumped|converted|ripped)\s+(?:by|from|with)\s+[^\n]{0,80}", re.I)
+# the launch script or setup reading something the player copied in (a folder test, a glob over it, the patcher)
+_READS_PLAYER = re.compile(r"PATCHER_FILE|\b(?:gamedata|baseroms?|baseiso|roms|iso|disks?|data)/[^\s\"']*\*|\.(?:iso|z64|n64|v64|dsk|po|do|woz|nib|chd|cue)\b", re.I)
+
+
+def _derived_files(port):
+    """[(file, header text)] of small text files (also inside a .love/.zip in the package) whose first lines say they were made from game files."""
+    out = []
+    def look(name, head):
+        m = _DERIVED_HEAD.search(head[:400])
+        if m:
+            out.append((name, m.group(0).strip()))
+    for p in port.files():
+        try:
+            if p.suffix.lower() in (".love", ".zip") and p.stat().st_size < 50_000_000:
+                with zipfile.ZipFile(p) as z:
+                    for i in z.infolist()[:2000]:
+                        if i.file_size < 2_000_000 and re.search(r"\.(lua|json|txt|csv|ya?ml|js|py|inc|h|dat)$", i.filename, re.I):
+                            with z.open(i) as fh:
+                                look(f"{port.rel(p)}/{i.filename}", fh.read(400).decode("utf-8", "replace"))
+            elif p.stat().st_size < 2_000_000 and re.search(r"\.(lua|json|txt|csv|ya?ml|js|py|inc|h)$", p.name, re.I):
+                with open(p, "rb") as fh:
+                    look(port.rel(p), fh.read(400).decode("utf-8", "replace"))
+        except (OSError, zipfile.BadZipFile, RuntimeError):
+            continue
+    return out
+
+
+# folders the player copies the game into
+_PLAYER_DIRS = r"(?:gamedata|baseroms|baseiso|roms|isos|bios|assets|data)"
+
+
+@check
+def player_folder(port):
+    """files.data-folder: the script reads the player's files from $GAMEDIR/<folder>/, but the package has no such folder. Git and zips
+    drop empty folders, so the player gets nowhere to copy the game to; the folder ships with an instruction file in it."""
+    if port.gamedir is None:
+        return
+    for s in port.scripts:
+        lines = [(n, l) for n, l in enumerate(port.read_text(s).splitlines(), 1) if not l.strip().startswith("#")]
+        body = "\n".join(l for _, l in lines)
+        seen = set()
+        for n, l in lines:
+            for m in re.finditer(r"\"?\$\{?GAMEDIR\}?\"?/(" + _PLAYER_DIRS + r")/\"?\*|\[\[?\s+-[defs]\s+\"?\$\{?GAMEDIR\}?/(" + _PLAYER_DIRS + r")/", l):
+                d = m.group(1) or m.group(2)
+                if d in seen or (port.gamedir / d).exists():
+                    continue
+                if re.search(r"\b(mkdir|mv|cp|unzip|tar|7z\w*|ln)\b[^\n]*\$\{?GAMEDIR\}?\"?/" + d + r"\b", body) or re.search(r"\bmkdir\b[^\n]*\b" + d + r"\b", body):
+                    continue
+                seen.add(d)
+                yield Finding("files.data-folder", WARN, f"The script reads the player's files from `{d}/` (line {n}), but the package has no `{d}/` folder. "
+                              "Git and zip drop empty folders, so the player has no folder to copy the game into. Ship it with an instruction file inside that "
+                              "says what to copy there and where it comes from.", file=port.rel(s), line=n,
+                              fix=f"Add `{port.gamedir.name}/{d}/PUT_GAME_FILES_HERE.txt` with the same instructions as port.json's `inst`.")
+
+
+@check
+def update_credits(port):
+    """port.json.porter-removed / port.json.availability: a PR that updates a merged port keeps its porters credited and
+    doesn't relabel the game as free (PR mode: the base branch's port.json, --pr-base)."""
+    base = getattr(port, "pr_base", None)
+    pj = json_load(port)
+    if not isinstance(base, dict) or not isinstance(pj, dict):
+        return
+    f = port.rel(json_load_path(port)) if json_load_path(port) else "port.json"
+    old, new = base.get("attr") or {}, pj.get("attr") or {}
+    as_list = lambda v: [v] if isinstance(v, str) else [str(x) for x in (v or [])]
+    gone = [p for p in as_list(old.get("porter")) if p.strip().lower() not in {x.strip().lower() for x in as_list(new.get("porter"))}]
+    if gone:
+        yield Finding("port.json.porter-removed", WARN, f"This update drops {', '.join(f'`{g}`' for g in gone)} from `porter`. Everyone who made the port stays "
+                      "credited when someone else updates it; the new porter is added next to them.", file=f,
+                      fix='"porter": ' + json.dumps(as_list(old.get("porter")) + [x for x in as_list(new.get("porter")) if x.lower() not in {o.lower() for o in as_list(old.get("porter"))}]))
+    if str(old.get("availability") or "").lower() == "paid" and str(new.get("availability") or "").lower() in ("free", "full"):
+        yield Finding("port.json.availability", WARN, f'This update changes availability from "paid" to "{new.get("availability")}". The player still has to '
+                      "own the game, so it stays \"paid\".", file=f, fix='"availability": "paid"')
+
+
+_GH_REPO = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?(?=[/#?)\]\s\"'>]|$)")
+
+
+@check
+def legal_upstream(port):
+    """legal.upstream: the game's upstream repository (linked from the README or port.json) says its code comes from a
+    decompilation; with AI-assistant files and/or a young repository the crew checks it against the hard rules (vetted
+    decomps only, public for years, MV only; no AI-made ones). Online, cached; skipped with PMCHECK_OFFLINE=1."""
+    seen = []
+    for _, t in _port_texts(port):
+        for owner, repo in _GH_REPO.findall(t):
+            if owner.lower() in ("portsmaster", "portsmaster-mv") or (owner, repo) in seen:
+                continue
+            seen.append((owner, repo))
+    for owner, repo in seen[:4]:
+        info = data.upstream_repo(owner, repo)
+        if not info or not info.get("decomp"):
+            continue
+        try:
+            age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(info["created"].replace("Z", "+00:00"))).days
+        except (TypeError, ValueError, AttributeError):
+            age = None
+        facts = [f'its `{info["decomp"][0]}` says "{info["decomp"][1]}"']
+        if age is not None:
+            facts.append(f"the repository is {age // 365} year{'s' if age // 365 != 1 else ''} old" if age >= 365 else f"the repository is {age} days old")
+        if info.get("ai"):
+            facts.append(f"it has AI-assistant files ({', '.join(f'`{x}`' for x in info['ai'])})")
+        young = age is not None and age < 2 * 365
+        yield Finding("legal.upstream", WARN if young or info.get("ai") else INFO,
+                      f"The port builds on https://github.com/{info['repo']}: " + "; ".join(facts) + ". The hard rules take only vetted decompilations "
+                      "(public for years, known authors, never taken down), on Multiverse only, and no AI-made or unvetted ones; a reimplementation that "
+                      "takes its game logic from a decompilation counts as one. The crew decides.",
+                      file="README.md", fix="Say in the PR where the code comes from and how long the project has been public; the crew decides main, MV or neither.")
+
+
+@check
+def legal_shipped_data(port):
+    """legal.shipped-data: the port says the game comes from the player's own copy, nothing in it reads the player's files, and it ships
+    data files that say they were generated from the game (Carmen: the city text, Apple II screens and songs already in the zip)."""
+    texts = _port_texts(port)
+    claim = next(((r, m.group(0)) for r, t in texts for m in [PLAYER_DUMP_RE.search(t)] if m), None)
+    if not claim:
+        return
+    code = "\n".join(port.read_text(s) for s in port.scripts)
+    code += "\n".join(port.read_text(p) for p in port.files() if p.name in ("patchscript", "patchscript64") or p.suffix == ".sh")
+    if _READS_PLAYER.search(code) or (port.gamedir is not None and any((port.gamedir / d).is_dir() for d in ("gamedata", "baseroms", "baseiso", "roms", "isos"))):
+        return
+    derived = _derived_files(port)
+    if not derived:
+        return
+    shown = ", ".join(f"`{f}` (\"{h[:60]}\")" for f, h in derived[:3]) + (f" and {len(derived) - 3} more" if len(derived) > 3 else "")
+    yield Finding("legal.shipped-data", WARN, f"{claim[0]} says the game comes from the player's own copy (\"{claim[1]}\"), but nothing in the port reads the player's files, "
+                  f"and the package ships data that says it was made from the game: {shown}. The hard rules don't allow shipping a game's data in any form, "
+                  "converted or not: the port reads it from the player's copy on the device.",
+                  file=re.sub(r"(\.(?:love|zip))/.*$", r"\1", derived[0][0]),
+                  fix="Ship only the engine and convert the player's files on first launch (a patchscript), or say in the PR where the data comes from.")
+
+
 @check
 def legal_source(port):
     """legal.recomp / legal.decomp: the hard rules on where a port's code comes from (AGENTS.md, "What may be ported")."""
     texts = _port_texts(port)
     rec = next(((f, m.group(0)) for f, t in texts for m in [RECOMP_RE.search(t)] if m), None)
-    dec = next(((f, m.group(0)) for f, t in texts for m in [DECOMP_RE.search(t)] if m), None)
+    notices = [(port.rel(p), port.read_text(p)) for p in port.files() if re.search(r"(?:^|/)licen[cs]es?/|notice|third.?party", port.rel(p), re.I)
+               and p.suffix.lower() in (".txt", ".md", "") and p.stat().st_size < 500_000]
+    dec = next(((f, re.sub(r"\s+", " ", m.group(0))) for f, t in texts + notices for m in [DECOMP_RE.search(t)] if m), None)
     body = "\n".join(port.read_text(s) for s in port.scripts)
     if rec:
         # patches/ holds the build's source patches (the README's Compile section), not a translation step

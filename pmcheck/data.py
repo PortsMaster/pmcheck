@@ -72,6 +72,9 @@ RUNTIME_KEY = re.compile(
 )
 # Runtime catalog snapshot from PortMaster-New's ports.json; refresh with tools/update_runtimes.py
 RUNTIMES = json.loads((Path(__file__).parent / "runtimes.json").read_text())
+# Runtimes PortMaster ships in its own folder (PortMaster-GUI PortMaster/runtimes/): no download, never in port.json's runtime list.
+# The PortMaster app itself runs on LÖVE 11.5; ports source $controlfolder/runtimes/love_11.5/love.txt.
+BUILTIN_RUNTIMES = {"love_11.5": "$controlfolder/runtimes/love_11.5"}
 
 # Prebuilt PortMaster tools/loaders: shipping one doesn't mean the porter compiled anything.
 PREBUILT_RE = re.compile(r"^(gmloader(next|-next)?|box64|box86|love|frt_[\w.]+|westonwrap|gptokeyb2?|7zzs|xdelta3|innoextract|portmsg|mkxp-z|gamepad-picker)(\.(aarch64|armhf|x86_64))?$", re.I)
@@ -259,6 +262,52 @@ def runtime_in_live_catalog(squashfs):
             cache.write_text(json.dumps(names))
         return squashfs in json.loads(cache.read_text())
     except (OSError, ValueError, KeyError):
+        return None
+
+
+# ---------------------------------------------------------------- legal.upstream
+# What a game's upstream repository says about where its code comes from, for the hard rules on decomps
+# (vetted only: public for years, known authors) and AI-made code.
+UPSTREAM_AI_FILES = ("CLAUDE.md", "AGENTS.md", "AGENT.md", "GEMINI.md", ".claude", ".cursor", ".cursorrules", ".aider.conf.yml")
+UPSTREAM_DOCS = re.compile(r"^(?:README|UPSTREAM|THIRD[-_]?PARTY[\w-]*|CREDITS|NOTICE)(?:\.md|\.txt)?$", re.I)
+UPSTREAM_DECOMP = re.compile(r"\bdecompil\w*|\bdecomp\b|reconstruction\s+of\s+the\s+original(?:\s+game'?s?)?\s+code", re.I)
+
+
+def upstream_repo(owner, repo):
+    """{"created": ISO date, "ai": [AI-assistant files at the root], "decomp": (file, sentence) or None} for a public GitHub
+    repo, cached for six hours in the temp folder; None offline (PMCHECK_OFFLINE=1), for a repo that doesn't exist, or on an error.
+    Two API calls (repository, root listing; GITHUB_TOKEN raises the limit), then raw files: the README and notices at the
+    root and docs/DEVELOPING.md."""
+    if os.environ.get("PMCHECK_OFFLINE"):
+        return None
+    key = re.sub(r"[^\w.-]", "_", f"{owner}__{repo}")
+    cache = Path(tempfile.gettempdir()) / f"pmcheck-upstream-{key}.json"
+    try:
+        if cache.exists() and time.time() - cache.stat().st_mtime < 6 * 3600:
+            return json.loads(cache.read_text())
+        headers = {"User-Agent": "pmcheck", "Accept": "application/vnd.github+json"}
+        if os.environ.get("GITHUB_TOKEN"):
+            headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+        get = lambda url: urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15).read()
+        meta = json.loads(get(f"https://api.github.com/repos/{owner}/{repo}"))
+        root = json.loads(get(f"https://api.github.com/repos/{owner}/{repo}/contents/"))
+        names = [x["name"] for x in root if isinstance(x, dict)]
+        info = {"repo": meta.get("full_name") or f"{owner}/{repo}", "created": meta.get("created_at"),
+                "ai": [n for n in names if n in UPSTREAM_AI_FILES], "decomp": None}
+        for path in [n for n in names if UPSTREAM_DOCS.match(n)] + ["docs/DEVELOPING.md"]:
+            try:
+                text = urllib.request.urlopen(urllib.request.Request(f"https://raw.githubusercontent.com/{info['repo']}/HEAD/{path}",
+                                                                     headers={"User-Agent": "pmcheck"}), timeout=15).read(400_000).decode("utf-8", "replace")
+            except OSError:
+                continue
+            m = UPSTREAM_DECOMP.search(text)
+            if m:
+                line = text[text.rfind("\n", 0, m.start()) + 1:text.find("\n", m.end()) if text.find("\n", m.end()) > 0 else len(text)]
+                info["decomp"] = (path, re.sub(r"\s+", " ", line).strip()[:160])
+                break
+        cache.write_text(json.dumps(info))
+        return info
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
